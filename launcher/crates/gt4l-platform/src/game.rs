@@ -230,7 +230,7 @@ pub fn start(
     }
     let session_dir = dirs.session(&session_name());
     fs::create_dir_all(&session_dir).map_err(|error| format!("session folder: {error}"))?;
-    prune_sessions(&dirs.sessions(), KEEP_SESSIONS);
+    prune_sessions(&dirs.sessions(), KEEP_SESSIONS, &session_dir);
 
     let inherited: Vec<String> = std::env::vars_os()
         .filter_map(|(name, _)| name.into_string().ok())
@@ -323,15 +323,27 @@ fn session_name() -> String {
     format!("session-{seconds}")
 }
 
-fn prune_sessions(sessions: &Path, keep: usize) {
+/// Keeps the newest `keep` session folders, oldest first by their time, and never the one just made (`current`). The game
+/// started on its own also writes folders here (`standalone-<time>`): sorted by name they all came after `session-<time>`, so
+/// with 20 of them the launcher removed the session it had just made and could not write its game log (PC VR test, 2026-11-25).
+fn prune_sessions(sessions: &Path, keep: usize, current: &Path) {
     let Ok(entries) = fs::read_dir(sessions) else {
         return;
     };
-    let mut names: Vec<PathBuf> = entries.filter_map(|entry| entry.ok().map(|entry| entry.path())).collect();
-    names.sort();
-    if names.len() > keep {
-        for old in &names[..names.len() - keep] {
-            let _ = fs::remove_dir_all(old);
+    let mut folders: Vec<(SystemTime, PathBuf)> = entries
+        .filter_map(|entry| entry.ok())
+        .map(|entry| {
+            let time = entry.metadata().and_then(|metadata| metadata.modified()).unwrap_or(UNIX_EPOCH);
+            (time, entry.path())
+        })
+        .collect();
+    folders.sort();
+    if folders.len() > keep {
+        let remove = folders.len() - keep;
+        for (_, old) in folders.iter().take(remove) {
+            if old != current {
+                let _ = fs::remove_dir_all(old);
+            }
         }
     }
 }
@@ -339,6 +351,23 @@ fn prune_sessions(sessions: &Path, keep: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pruning_keeps_the_session_just_made_whatever_the_other_folders_are_called() {
+        let sessions = scratch("prune");
+        for i in 0..5 {
+            fs::create_dir_all(sessions.join(format!("standalone-{i}"))).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let current = sessions.join("session-9");
+        fs::create_dir_all(&current).unwrap();
+        prune_sessions(&sessions, 3, &current);
+        assert!(current.exists(), "the new session survives although its name sorts first");
+        let left: Vec<String> = fs::read_dir(&sessions).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left.len(), 3, "{left:?}");
+        assert!(!sessions.join("standalone-0").exists() && sessions.join("standalone-4").exists(), "the oldest go first: {left:?}");
+        let _ = fs::remove_dir_all(&sessions);
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let folder = std::env::temp_dir().join(format!("gt4l-game-{name}-{}", std::process::id()));
