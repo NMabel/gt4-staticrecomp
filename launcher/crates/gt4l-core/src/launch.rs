@@ -274,6 +274,14 @@ pub fn coregs20_environment(
         crate::settings::HUD_FPS_ONLY => drop(variables.insert("GT4_HW_HUD", "fps".to_string())),
         _ => {}
     }
+    // PC VR (Spec II, docs/VR.md): the headset; the game keeps its own VR settings in vr.ini beside game.ini.
+    if settings.is_on("vr") {
+        variables.insert("GT4_VR", "1".to_string());
+    }
+    // CoreGS 2.0's GPU-recording thread (the multithreaded test build reads it; the F2 VR menu can also change it live).
+    if settings.is_on("gs_thread") {
+        variables.insert("GT4_CORE2_THREADED", "1".to_string());
+    }
     // No frametime.csv in the session folder any more (owner, 2026-11-03: not needed). GT4_HW_FRAMETIME_LOG=<csv> by hand
     // still writes it for a bench (scripts/coregs2_bench/frametime_plot.py).
     if settings.gs_value("texture_load") == "true" {

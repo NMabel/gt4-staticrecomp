@@ -186,6 +186,16 @@ pub const SETTINGS: &[SettingDef] = &[
         connected: true,
     },
     SettingDef {
+        id: "gs_thread",
+        page: Page::Graphics,
+        group: "Renderer",
+        title: "Multithreaded renderer (experimental)",
+        info: "CoreGS 2.0 records its graphics card work on a processor thread of its own, so the game's thread waits less.                Most useful at high render scales. Only the multithreaded test build has it; other builds ignore it.",
+        kind: TOGGLE,
+        default: "off",
+        connected: true,
+    },
+    SettingDef {
         id: "render_scale",
         page: Page::Graphics,
         group: "Image",
@@ -237,6 +247,16 @@ pub const SETTINGS: &[SettingDef] = &[
         info: "The graphics card that draws the game. Automatic picks a dedicated card over integrated graphics, then the one with the most video memory.",
         kind: Kind::Gpu,
         default: "auto",
+        connected: true,
+    },
+    SettingDef {
+        id: "vr",
+        page: Page::Display,
+        group: "Window",
+        title: "VR (experimental)",
+        info: "Plays Gran Turismo 4 Spec II in a SteamVR headset with CoreGS 2.0: a head-tracked cockpit and a large screen for menus                and replays. Start SteamVR first. F2 opens the VR menu in the headset. Off plays on the monitor as before.",
+        kind: TOGGLE,
+        default: "off",
         connected: true,
     },
     SettingDef {

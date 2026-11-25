@@ -218,6 +218,8 @@ pub fn settings_table_with_monitors(
             "vsync" if settings.get("renderer") == gt4l_core::settings::CORE_GS_20 => without_fast_vsync(&mut row),
             // TASK-135: CoreGS 2.0's own; GSdx has its overlay rows.
             "performance_hud" => row["visible_when"] = json!({ "id": "renderer", "equals": gt4l_core::settings::CORE_GS_20 }),
+            // CoreGS 2.0's own (GSdx has neither).
+            "gs_thread" | "vr" => row["visible_when"] = json!({ "id": "renderer", "equals": gt4l_core::settings::CORE_GS_20 }),
             _ => {}
         }
         rows.push(row);
