@@ -8,6 +8,10 @@ use crate::messages;
 
 const STOP_PREFIX: &str = "[ee] stopped after ";
 const CYCLES_MARKER: &str = " cycles: ";
+/// The exit code of a process that ends in a fast-fail (std::terminate, abort()): 0xC0000409.
+const FAST_FAIL_EXIT: i32 = -1_073_740_791;
+/// What the PC VR build writes to the log before it ends the process from std::terminate or abort() (exit code 3).
+const TERMINATE_MARKER: &str = "[crash] std::terminate; stack:";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -29,9 +33,20 @@ pub fn classify(log_text: &str, exit_code: Option<i32>) -> Outcome {
     // prints a reason, is still a crash.
     if exit_code == Some(0) && (reason.as_deref() == Some("window closed") || reason.is_none()) {
         Outcome::NormalClose
+    } else if reason.as_deref() == Some("window closed") && ends_in_teardown_fault(log_text, exit_code) {
+        // PC VR: the player closed the window and the game had stopped its emulation, then the process ended in a
+        // fast-fail while its VR session was torn down (owner, 2026-11-26: closing from SteamVR, the X button or Alt+F4
+        // always showed an error). Nothing of the player's session is lost at that point, so it is a normal close.
+        Outcome::NormalClose
     } else {
         Outcome::Crashed { reason, exit_code }
     }
+}
+
+/// True when a process that already stopped its emulation for a closed window ended in the teardown fast-fail: exit code
+/// 0xC0000409, or exit code 3 after the game's own `[crash] std::terminate` stack line.
+fn ends_in_teardown_fault(log_text: &str, exit_code: Option<i32>) -> bool {
+    exit_code == Some(FAST_FAIL_EXIT) || (exit_code == Some(3) && log_text.lines().any(|line| line.trim() == TERMINATE_MARKER))
 }
 
 /// True when the log holds the game's final shutdown line (`[ee] stopped after ...`). The launcher waits for it before
@@ -153,6 +168,19 @@ mod tests {
     fn window_closed_with_nonzero_exit_is_a_crash() {
         let log = "[ee] stopped after 5 frames, 1 cycles: window closed\n";
         assert!(matches!(classify(log, Some(3)), Outcome::Crashed { exit_code: Some(3), .. }));
+        assert!(matches!(classify(log, Some(1)), Outcome::Crashed { exit_code: Some(1), .. }));
+    }
+
+    #[test]
+    fn a_vr_teardown_fast_fail_after_window_closed_is_a_normal_close() {
+        let log = "[ee] stopped after 5 frames, 1 cycles: window closed\n[perf] session end\n";
+        assert_eq!(classify(log, Some(-1_073_740_791)), Outcome::NormalClose);
+        let with_stack = format!("{log}[crash] std::terminate; stack:\n[crash]  #0 gt4-spec2.exe+0x8140\n");
+        assert_eq!(classify(&with_stack, Some(3)), Outcome::NormalClose);
+        // The same codes after any other stop reason, or before the emulation stopped, stay crashes.
+        let other = "[ee] stopped after 5 frames, 1 cycles: no translated code at 0x00123456\n";
+        assert!(matches!(classify(other, Some(-1_073_740_791)), Outcome::Crashed { .. }));
+        assert!(matches!(classify("boot\n", Some(-1_073_740_791)), Outcome::Crashed { .. }));
     }
 
     #[test]

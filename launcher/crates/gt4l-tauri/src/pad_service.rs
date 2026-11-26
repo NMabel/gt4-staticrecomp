@@ -395,6 +395,7 @@ impl Wheels {
             let captured = self.capture.as_mut().and_then(|pending| pending.state.step(&readings));
             if let Some(captured) = captured {
                 if let Some(pending) = self.capture.take() {
+                    log(app, &format!("wheel capture answered: {} (device {})", captured.source, captured.device));
                     let device_name =
                         self.entries.iter().find(|entry| entry.id == captured.device).map(|entry| entry.name.clone()).unwrap_or_default();
                     let _ = pending.reply.send(Ok(WheelCaptureAnswer { captured, device_name }));
@@ -413,6 +414,15 @@ impl Wheels {
         self.listed_at = Some(Instant::now());
         ask.request.primary = wheel_service::primary(&self.entries, &configured_wheel(app));
         self.watch_until = Some(Instant::now() + WHEEL_WATCH);
+        log(
+            app,
+            &format!(
+                "wheel capture started: {:?}, plain sources mean device {:?}, devices {}",
+                ask.request.want,
+                ask.request.primary,
+                self.entries.iter().map(|entry| format!("{}={} ({})", entry.id, entry.name, entry.guid)).collect::<Vec<_>>().join("; ")
+            ),
+        );
         self.capture = Some(PendingWheelCapture { state: WheelCaptureState::new(ask.request), reply });
     }
 
