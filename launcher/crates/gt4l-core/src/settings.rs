@@ -254,7 +254,7 @@ pub const SETTINGS: &[SettingDef] = &[
         page: Page::Display,
         group: "Window",
         title: "VR (experimental)",
-        info: "Plays Gran Turismo 4 Spec II in a SteamVR headset with CoreGS 2.0: a head-tracked cockpit and a large screen for menus                and replays. Start SteamVR first. F2 opens the VR menu in the headset. Off plays on the monitor as before.",
+        info: "Plays Gran Turismo 4 Spec II in a SteamVR headset with CoreGS 2.0: a head-tracked cockpit and a large screen for menus                and replays. Start SteamVR first. F2 opens the VR menu in the headset. With VR on, the headset sets the resolution: the game                window takes the shape of one eye, and the render resolution follows SteamVR and the VR menu. Off plays on the monitor as before.",
         kind: TOGGLE,
         default: "off",
         connected: true,

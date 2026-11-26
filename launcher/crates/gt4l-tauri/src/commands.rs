@@ -453,6 +453,10 @@ pub fn prepare_play(shared: &Shared, program_dir: &Path, wheel: &Value) -> Resul
     if mappings.exists() {
         extra.push(("SDL_GAMECONTROLLERCONFIG_FILE".into(), mappings.display().to_string()));
     }
+    // PC VR: the headset menu's values (F2) live in vr.ini beside game.ini; a Play start names it, as a direct start does.
+    if launch::vr_session(&state.config.settings) {
+        extra.push((launch::VR_CONFIG_VARIABLE.into(), state.user_dirs.config_dir().join(launch::VR_CONFIG_FILE).display().to_string()));
+    }
     if game.id == games::GT4.id {
         let ra_cfg = gt4l_core::retroachievements::RaConfig::load(&state.user_dirs.retroachievements_file());
         for (key, value) in ra_cfg.launch_environment(&dirs.retroachievements_cache(), language) {

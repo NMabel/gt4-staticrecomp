@@ -640,6 +640,31 @@ fn the_display_target_becomes_gt4_monitor_and_gt4_output_size() {
 }
 
 #[test]
+fn a_vr_session_leaves_the_output_size_to_the_headset() {
+    let textures = TextureLocation::default_folder(Path::new(r"D:\data\Textures"));
+    let target = display_target(r"\\.\DISPLAY2", 3440, 1440);
+    let mut settings = Settings::default();
+    settings.set("renderer", "coregs20").unwrap();
+    assert!(!launch::vr_session(&settings));
+    let flat = env_map(&launch::plan_coregs20_launch(&inputs(), &settings, Some(&target), &textures, &[]).environment);
+    assert_eq!(flat["GT4_OUTPUT_SIZE"], "3440x1440");
+    settings.set("vr", "on").unwrap();
+    assert!(launch::vr_session(&settings));
+    let headset = launch::plan_coregs20_launch(&inputs(), &settings, Some(&target), &textures, &[]);
+    let environment = env_map(&headset.environment);
+    assert_eq!(environment["GT4_VR"], "1");
+    assert_eq!(environment["GT4_MONITOR"], r"\\.\DISPLAY2", "the window still opens on the chosen monitor");
+    assert!(!environment.contains_key("GT4_OUTPUT_SIZE"), "the window takes the shape of one eye");
+    let names: Vec<&String> = headset.environment.iter().map(|(name, _)| name).collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(names, sorted, "the environment stays sorted by name");
+    // GSdx has no VR: the switch alone is not a VR session.
+    settings.set("renderer", "pcsx2").unwrap();
+    assert!(!launch::vr_session(&settings));
+}
+
+#[test]
 fn restart_marker_is_detected_in_the_game_log() {
     assert!(launch::restart_requested(&format!("boot\n{}\nmore\n", launch::GS_RESTART_MARKER)));
     assert!(!launch::restart_requested("[gs-ipc] restart requested: renderer pcsx2\n"));

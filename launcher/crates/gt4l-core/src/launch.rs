@@ -230,6 +230,18 @@ pub fn uses_coregs20(settings: &Settings) -> bool {
     settings.get("renderer") == settings::CORE_GS_20
 }
 
+/// Whether this session plays in a VR headset (CoreGS 2.0 with the VR switch on). The headset then decides the game window
+/// (the shape of one eye) and the render resolution (the F2 menu in the headset, and SteamVR's own resolution setting): the
+/// Resolution and Render scale rows are greyed out and no `GT4_OUTPUT_SIZE` is sent.
+pub fn vr_session(settings: &Settings) -> bool {
+    uses_coregs20(settings) && settings.is_on("vr")
+}
+
+/// The headset menu's own file (F2 in the headset: screen, world scale, camera calibration, HUD, render resolution), in the
+/// user config folder beside `game.ini`. A direct start finds it there by itself; Play names it in [`VR_CONFIG_VARIABLE`].
+pub const VR_CONFIG_FILE: &str = "vr.ini";
+pub const VR_CONFIG_VARIABLE: &str = "GT4_VR_CONFIG_FILE";
+
 /// The variables of a CoreGS 2.0 session (TASK-027). The renderer lives in the game executable, so no process, pin or
 /// INI goes with it. Scale: the session plan's multiplier, as GSdx gets it. The effect toggles (TASK-186): each of the old
 /// Performance Mode's items is its own switch. Custom textures: the same Textures folder and the same row as GSdx. The card
@@ -607,7 +619,12 @@ pub fn plan_coregs20_launch(
     inherited_names: &[String],
 ) -> LaunchPlan {
     let environment = coregs20_environment(settings, display, textures);
-    plan_with(inputs, with_display(environment, display), inherited_names)
+    let mut environment = with_display(environment, display);
+    if vr_session(settings) {
+        // The headset sizes the window and the render resolution ([`vr_session`]); the monitor stays.
+        environment.retain(|(name, _)| name != "GT4_OUTPUT_SIZE");
+    }
+    plan_with(inputs, environment, inherited_names)
 }
 
 /// Plans one PCSX2 GS launch. Pure: the caller writes `paths.config` (see [`gs_config_text`]) before starting.

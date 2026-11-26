@@ -222,6 +222,12 @@ pub fn settings_table_with_monitors(
             "gs_thread" | "vr" => row["visible_when"] = json!({ "id": "renderer", "equals": gt4l_core::settings::CORE_GS_20 }),
             _ => {}
         }
+        // PC VR: the headset decides the window and the render resolution (launch::vr_session); these rows wait for VR off.
+        if (definition.id == "resolution" || definition.id == "render_scale") && gt4l_core::launch::vr_session(settings) {
+            row["disabled"] = json!(true);
+            row["note_key"] = json!("settings.set_by_headset");
+            row["note"] = json!("Set by the VR headset (F2 in the headset)");
+        }
         rows.push(row);
     }
     for row in pcsx2_table_rows() {
@@ -1153,6 +1159,28 @@ mod table_tests {
         let cards = [card_with_queues("Radeon", Some(16)), card_with_queues("Steam Deck", Some(1))];
         let table = settings_table_with_monitors(&chosen, &Controls::default(), &[], &cards, false);
         assert_eq!(row(&table, "present_thread")["disabled"], false);
+    }
+
+    #[test]
+    fn vr_on_greys_out_the_resolution_and_the_render_scale() {
+        let mut settings = Settings::default();
+        settings.set("renderer", gt4l_core::settings::CORE_GS_20).unwrap();
+        let flat = settings_table(&settings, &Controls::default());
+        for id in ["resolution", "render_scale"] {
+            assert_eq!(row(&flat, id)["disabled"], false, "{id}: works without VR");
+            assert!(row(&flat, id).get("note_key").is_none());
+        }
+        settings.set("vr", "on").unwrap();
+        let headset = settings_table(&settings, &Controls::default());
+        for id in ["resolution", "render_scale"] {
+            assert_eq!(row(&headset, id)["disabled"], true, "{id}: the headset decides it");
+            assert_eq!(row(&headset, id)["note_key"], "settings.set_by_headset");
+        }
+        assert_eq!(row(&headset, "monitor")["disabled"], false, "the monitor still chooses where the window opens");
+        // GSdx has no VR: a stored VR switch changes nothing there.
+        settings.set("renderer", gt4l_core::settings::PCSX2_GS).unwrap();
+        let gsdx = settings_table(&settings, &Controls::default());
+        assert_eq!(row(&gsdx, "resolution")["disabled"], false);
     }
 
     #[test]
