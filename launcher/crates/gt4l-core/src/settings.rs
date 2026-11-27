@@ -89,8 +89,12 @@ const RENDERER_CHOICES: &[Choice] = &[
 /// The strength of CoreGS 2.0's FSR1 sharpening (GSdx has CAS instead).
 const FRAME_RATE_CHOICES: &[Choice] = &[
     Choice { value: "60", label: "60 FPS", selectable: true },
+    Choice { value: FRAME_RATE_MONITOR, label: "Monitor's refresh rate (up to 480 FPS)", selectable: true },
     Choice { value: "30", label: "30 FPS", selectable: true },
 ];
+/// High frame rate on the desktop (owner, 2026-11-27): one picture per refresh of the monitor (75, 120, 144, 240 Hz), the physics at
+/// 60. In VR the game always follows the headset's refresh; this row is not used there.
+pub const FRAME_RATE_MONITOR: &str = "monitor";
 
 const COREGS_SHARPENING_CHOICES: &[Choice] = &[
     Choice { value: "off", label: "Off", selectable: true },
@@ -214,7 +218,7 @@ pub const SETTINGS: &[SettingDef] = &[
         page: Page::Graphics,
         group: "Performance",
         title: "Frame rate (experimental)",
-        info: "60 FPS is the default: in a race, when the PC cannot keep up, the frame rate drops instead of the game slowing down, with the same physics. The 30 FPS mode is for weaker PCs: races draw 30 frames per second. Both are experimental; menus stay at 60.",
+        info: "60 FPS is the default: in a race, when the PC cannot keep up, the frame rate drops instead of the game slowing down, with the same physics. Monitor's refresh rate draws one picture per refresh of your monitor (75, 120, 144 Hz and more, up to 480) with the physics still at 60, and falls back to 60 when the PC cannot keep up. The 30 FPS mode is for weaker PCs: races draw 30 frames per second. All are experimental; menus stay at 60. In VR the game always follows the headset's own refresh rate.",
         kind: Kind::Choice(FRAME_RATE_CHOICES),
         default: "60",
         connected: true,

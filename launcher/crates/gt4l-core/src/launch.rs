@@ -271,8 +271,15 @@ pub fn coregs20_environment(
     // TASK-082: one frame drawn in two, in a running race. The physics stay at 60 Hz.
     // TASK-146 (rc12, experimental): 60 FPS lets the framerate drop in a running race when the PC falls behind, leaving
     // frames out so the game keeps its full speed; with time to spare every frame is drawn.
-    if settings.get("frame_rate") == "30" {
+    // Monitor's refresh rate (owner, 2026-11-27): one picture per monitor refresh, the physics at 60 (GT4_HFR=1; the game falls back
+    // to 60 itself). In VR the game follows the headset's refresh whatever this row says (GT4_VR=1 turns it on), so the row only
+    // keeps the frames-left-out safety there.
+    let vr = settings.is_on("vr");
+    let frame_rate = settings.get("frame_rate");
+    if frame_rate == "30" && !vr {
         variables.insert("GT4_FRAME_SKIP_FORCE", "2".to_string());
+    } else if frame_rate == crate::settings::FRAME_RATE_MONITOR && !vr {
+        variables.insert("GT4_HFR", "1".to_string());
     } else {
         variables.insert("GT4_FRAME_SKIP", "1".to_string());
     }
@@ -513,7 +520,7 @@ pub fn controller_environment(settings: &Settings) -> Option<String> {
 pub const GAMEPAD_MAPPINGS_FILE: &str = "gamecontrollerdb.txt";
 
 /// The `game.ini` keys of a CoreGS 2.0 choice: `renderer=coregs20`, then `hw_scale`, `hw_effect_flares`,
-/// `hw_effect_road_sheen`, `hw_effect_targets`, `hw_textures`, `hw_frame_skip`, `hw_frame_skip_adaptive`, `hw_hud`,
+/// `hw_effect_road_sheen`, `hw_effect_targets`, `hw_textures`, `hw_frame_skip`, `hw_frame_skip_adaptive`, `hw_hfr`, `hw_hud`,
 /// `hw_present_shared_queue` (written only when off), `hw_postfx`, `hw_sharpening` and `hw_adapter`, each standing for its
 /// variable in [`coregs20_environment`], and `hw_present_mode=fifo` over a stored "Fast" vsync (only here, so GSdx keeps
 /// its `present_mode`).
@@ -530,6 +537,7 @@ pub fn coregs20_section(settings: &Settings, display: Option<&DisplayTarget>, te
             "GT4_CORE2_EFFECTS_1X" => "hw_effect_targets",
             "GT4_FRAME_SKIP_FORCE" => "hw_frame_skip",
             "GT4_FRAME_SKIP" => "hw_frame_skip_adaptive",
+            "GT4_HFR" => "hw_hfr",
             "GT4_HW_HUD" => "hw_hud",
             "GT4_HW_PRESENT_SHARED_QUEUE" => "hw_present_shared_queue",
             "GT4_HW_TEXTURES" => "hw_textures",

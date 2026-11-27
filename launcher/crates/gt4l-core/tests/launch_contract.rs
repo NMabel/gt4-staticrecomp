@@ -327,6 +327,21 @@ fn a_coregs20_session_runs_the_hw_renderer_with_the_shared_choices() {
     assert!(!tuned.contains_key("GT4_CORE2_PERFORMANCE"), "the bundle is not sent any more");
     assert_eq!(tuned["GT4_FRAME_SKIP_FORCE"], "2");
     assert!(!tuned.contains_key("GT4_FRAME_SKIP"), "30 FPS is the fixed pattern alone");
+    // The monitor's refresh rate: high frame rate alone on the desktop; in VR the game follows the headset by itself, so the
+    // row only keeps the frames-left-out safety there.
+    settings.set("frame_rate", "monitor").unwrap();
+    let monitor = env_map(&launch::coregs20_environment(&settings, None, &textures));
+    assert_eq!(monitor["GT4_HFR"], "1");
+    assert!(!monitor.contains_key("GT4_FRAME_SKIP") && !monitor.contains_key("GT4_FRAME_SKIP_FORCE"));
+    assert!(launch::coregs20_section(&settings, None, &textures).contains("hw_hfr=1\n"));
+    settings.set("vr", "on").unwrap();
+    let in_vr = env_map(&launch::coregs20_environment(&settings, None, &textures));
+    assert!(!in_vr.contains_key("GT4_HFR"), "VR needs no switch: the headset's refresh decides");
+    assert_eq!(in_vr["GT4_FRAME_SKIP"], "1");
+    settings.set("frame_rate", "30").unwrap();
+    assert!(!env_map(&launch::coregs20_environment(&settings, None, &textures)).contains_key("GT4_FRAME_SKIP_FORCE"),
+            "no 30 FPS pattern in the headset");
+    settings.set("vr", "off").unwrap();
     assert!(!tuned.contains_key("GT4_HW_TEXTURES"));
     assert_eq!(tuned["GT4_HW_POSTFX"], "fxaa");
     assert_eq!(tuned["GT4_CORE2_FSR_SHARPNESS"], "0.2");
