@@ -2,7 +2,7 @@
 
 ## TASK-211 CoreGS 2.0 Frame Generation launcher selector (2026-11-28)
 
-Candidate launcher built from `task/211-launcher-frame-generation`, based on `task/coregs-fps-launcher`.
+Candidate launcher built from `task/211-launcher-frame-generation`, based on `task/coregs-fps-launcher`; [PR #1](https://github.com/NMabel/gt4-staticrecomp/pull/1) is open against that branch.
 Advanced > Frame Generation offers Off, FSR-FG and DLSS-FG. The CoreGS launch contract selects the requested
 provider at 120 output FPS, leaves game physics at 60 Hz, and disables Frame rate (Experimental) while a provider
 is selected. DLSS-G on Vulkan is documented as VSync Off only. The portable Release build was copied beside the
