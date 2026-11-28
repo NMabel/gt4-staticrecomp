@@ -334,7 +334,21 @@ fn a_coregs20_session_runs_the_hw_renderer_with_the_shared_choices() {
     assert_eq!(monitor["GT4_HFR"], "1");
     assert!(!monitor.contains_key("GT4_FRAME_SKIP") && !monitor.contains_key("GT4_FRAME_SKIP_FORCE"));
     assert!(launch::coregs20_section(&settings, None, &textures).contains("hw_hfr=1\n"));
+    assert!(!monitor.contains_key("GT4_HFR_HZ"), "the monitor's rate is not a fixed one");
+    // The fixed rates (owner, 2026-11-28): high frame rate planned for that rate; the game caps it with Vsync on.
+    for rate in ["120", "180", "240", "300"] {
+        settings.set("frame_rate", rate).unwrap();
+        let fixed = env_map(&launch::coregs20_environment(&settings, None, &textures));
+        assert_eq!(fixed["GT4_HFR"], "1");
+        assert_eq!(fixed["GT4_HFR_HZ"], rate);
+        assert!(!fixed.contains_key("GT4_FRAME_SKIP") && !fixed.contains_key("GT4_FRAME_SKIP_FORCE"));
+        assert!(launch::coregs20_section(&settings, None, &textures).contains(&format!("hw_hfr_hz={rate}\n")));
+    }
+    assert!(settings.set("frame_rate", "144").is_err(), "only multiples of 60 up to 300");
+    settings.set("frame_rate", "120").unwrap();
     settings.set("vr", "on").unwrap();
+    assert!(!env_map(&launch::coregs20_environment(&settings, None, &textures)).contains_key("GT4_HFR_HZ"), "VR follows the headset");
+    settings.set("frame_rate", "monitor").unwrap();
     let in_vr = env_map(&launch::coregs20_environment(&settings, None, &textures));
     assert!(!in_vr.contains_key("GT4_HFR"), "VR needs no switch: the headset's refresh decides");
     assert_eq!(in_vr["GT4_FRAME_SKIP"], "1");

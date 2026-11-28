@@ -280,6 +280,10 @@ pub fn coregs20_environment(
         variables.insert("GT4_FRAME_SKIP_FORCE", "2".to_string());
     } else if frame_rate == crate::settings::FRAME_RATE_MONITOR && !vr {
         variables.insert("GT4_HFR", "1".to_string());
+    } else if crate::settings::FRAME_RATE_FIXED.contains(&frame_rate) && !vr {
+        // A fixed rate (owner, 2026-11-28): the game caps it to the monitor's refresh with Vsync on.
+        variables.insert("GT4_HFR", "1".to_string());
+        variables.insert("GT4_HFR_HZ", frame_rate.to_string());
     } else {
         variables.insert("GT4_FRAME_SKIP", "1".to_string());
     }
@@ -538,6 +542,7 @@ pub fn coregs20_section(settings: &Settings, display: Option<&DisplayTarget>, te
             "GT4_FRAME_SKIP_FORCE" => "hw_frame_skip",
             "GT4_FRAME_SKIP" => "hw_frame_skip_adaptive",
             "GT4_HFR" => "hw_hfr",
+            "GT4_HFR_HZ" => "hw_hfr_hz",
             "GT4_HW_HUD" => "hw_hud",
             "GT4_HW_PRESENT_SHARED_QUEUE" => "hw_present_shared_queue",
             "GT4_HW_TEXTURES" => "hw_textures",

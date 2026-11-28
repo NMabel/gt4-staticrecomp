@@ -90,8 +90,15 @@ const RENDERER_CHOICES: &[Choice] = &[
 const FRAME_RATE_CHOICES: &[Choice] = &[
     Choice { value: "60", label: "60 FPS", selectable: true },
     Choice { value: FRAME_RATE_MONITOR, label: "Monitor's refresh rate (up to 480 FPS)", selectable: true },
+    Choice { value: "120", label: "120 FPS", selectable: true },
+    Choice { value: "180", label: "180 FPS", selectable: true },
+    Choice { value: "240", label: "240 FPS", selectable: true },
+    Choice { value: "300", label: "300 FPS", selectable: true },
     Choice { value: "30", label: "30 FPS", selectable: true },
 ];
+/// The fixed high frame rates (owner, 2026-11-28): multiples of 60 up to 300. With Vsync on the game shows the monitor's refresh
+/// when the monitor is slower; with Vsync off every picture.
+pub const FRAME_RATE_FIXED: &[&str] = &["120", "180", "240", "300"];
 /// High frame rate on the desktop (owner, 2026-11-27): one picture per refresh of the monitor (75, 120, 144, 240 Hz), the physics at
 /// 60. In VR the game always follows the headset's refresh; this row is not used there.
 pub const FRAME_RATE_MONITOR: &str = "monitor";
@@ -218,7 +225,7 @@ pub const SETTINGS: &[SettingDef] = &[
         page: Page::Graphics,
         group: "Performance",
         title: "Frame rate (experimental)",
-        info: "60 FPS is the default: in a race, when the PC cannot keep up, the frame rate drops instead of the game slowing down, with the same physics. Monitor's refresh rate draws one picture per refresh of your monitor (75, 120, 144 Hz and more, up to 480) with the physics still at 60, and falls back to 60 when the PC cannot keep up. The 30 FPS mode is for weaker PCs: races draw 30 frames per second. All are experimental; menus stay at 60. In VR the game always follows the headset's own refresh rate.",
+        info: "60 FPS is the default: in a race, when the PC cannot keep up, the frame rate drops instead of the game slowing down, with the same physics. Monitor's refresh rate draws one picture per refresh of your monitor (75, 120, 144 Hz and more, up to 480) with the physics still at 60, and falls back to 60 when the PC cannot keep up. 120, 180, 240 and 300 FPS draw that many pictures a second instead; with Vsync on a slower monitor shows its own refresh rate. The 30 FPS mode is for weaker PCs: races draw 30 frames per second. All are experimental; menus stay at 60. In VR the game always follows the headset's own refresh rate.",
         kind: Kind::Choice(FRAME_RATE_CHOICES),
         default: "60",
         connected: true,

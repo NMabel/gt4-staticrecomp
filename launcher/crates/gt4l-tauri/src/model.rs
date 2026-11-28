@@ -1096,7 +1096,8 @@ mod table_tests {
         let table = settings_table(&Settings::default(), &Controls::default());
         let skip = row(&table, "frame_rate");
         assert_eq!(skip["control"], "dropdown");
-        assert_eq!(skip["values"].as_array().unwrap().len(), 2);
+        // 60, the monitor's refresh rate, 120, 180, 240, 300 and 30 FPS (owner, 2026-11-27 and 2026-11-28).
+        assert_eq!(skip["values"].as_array().unwrap().len(), 7);
         assert_eq!(skip["page"], "basic", "the main Graphics section, not Advanced");
         assert_eq!(skip["default"], "60");
         assert_eq!(skip["current"], "60");
