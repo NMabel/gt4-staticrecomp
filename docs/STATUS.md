@@ -1,5 +1,22 @@
 # Current Status
 
+## TASK-211 CoreGS 2.0 Frame Generation launcher selector (2026-11-28)
+
+Candidate launcher built from `task/211-launcher-frame-generation`, based on `task/coregs-fps-launcher`.
+Advanced > Frame Generation offers Off, FSR-FG and DLSS-FG. The CoreGS launch contract selects the requested
+provider at 120 output FPS, leaves game physics at 60 Hz, and disables Frame rate (Experimental) while a provider
+is selected. DLSS-G on Vulkan is documented as VSync Off only. The portable Release build was copied beside the
+existing launcher as `GT4Recomp-FrameGeneration-test.exe`; the existing executable and install contents were not
+replaced. Build SHA-256: `d9cc75b43e58ab1193bdd12ea5516ec6082b17f681a59e0b60a8b52113dbbd33`.
+
+- **Checks:** `cargo test --workspace` passed; browser nav suite **265/265** passed; headless Edge confirmed the
+  selector in en-US and pt-BR and Frame rate disabled while FSR-FG is selected; locale files have matching 933 keys.
+- **Owner test pending:** compare FSR-FG and DLSS-FG with VSync off, then AMD with VSync on. Expected output is up to
+  120 FPS with simulation at 60 Hz; a 75 Hz display may show 75 synchronized frames when VSync is on. Do not use
+  DLSS-G with VSync on under the current Vulkan integration.
+- Full DOM focus-check did not finish under headless Edge; the focused browser checks and navigation suite passed.
+- Journal: [2026-11-28](journal/2026-11-28.md).
+
 ## TASK-208 PGO: the rc16 distribution build, PGO + ThinLTO for both games (owner, 2026-11-08/09)
 
 On `task/208-rc16-pgo` (from `task/208-both-game-variants` at 8ccafcf8, no source change). The owner approved the complete

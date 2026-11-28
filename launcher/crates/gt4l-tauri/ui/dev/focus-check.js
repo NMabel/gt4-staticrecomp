@@ -365,6 +365,29 @@
     check("the Performance HUD help is text in this language", T("setting.performance_hud.help").indexOf("setting.") !== 0, T("setting.performance_hud.help"));
     check("CoreGS 2.0 shows the Performance HUD as a choice in Advanced, Off by default", !!hudNode() && !!hudNode().closest("[data-section=\"advanced\"]") &&
       hudNode().getAttribute("aria-valuetext") === hudWords[0], hudNode() ? hudNode().getAttribute("aria-valuetext") : "no selector");
+    function frameGenerationNode() { return document.querySelector(".selector[data-setting=\"frame_generation\"]"); }
+    var fgChoices = ["off", "fsr", "dlss"].map(function (value) { return T("choice.frame_generation." + value); });
+    check("Frame Generation labels are translated", fgChoices[0] === T("settings.off") && fgChoices[1] === "FSR-FG" && fgChoices[2] === "DLSS-FG", fgChoices.join("|"));
+    check("Frame Generation is directly below the Performance HUD in Advanced", !!frameGenerationNode() &&
+      !!frameGenerationNode().closest("[data-section=\"advanced\"]") &&
+      hudNode().compareDocumentPosition(frameGenerationNode()) & Node.DOCUMENT_POSITION_FOLLOWING,
+      frameGenerationNode() ? frameGenerationNode().getAttribute("aria-valuetext") : "no selector");
+    check("Frame Generation help describes the 60 to 120 FPS mode", T("setting.frame_generation.help").indexOf("120") >= 0 &&
+      T("setting.frame_generation.help").indexOf("60 Hz") >= 0, T("setting.frame_generation.help"));
+    await GT4.backend.call("set_setting", { id: "frame_generation", value: "fsr" });
+    await setHash("#/settings/about");
+    await setHash("#/settings/graphics");
+    await wait(200);
+    var disabledRate = document.querySelector(".selector[data-setting=\"frame_rate\"]");
+    check("Frame rate is disabled while Frame Generation is selected", !!disabledRate && disabledRate.getAttribute("aria-disabled") === "true",
+      disabledRate ? disabledRate.getAttribute("aria-disabled") : "no selector");
+    await GT4.backend.call("set_setting", { id: "frame_generation", value: "off" });
+    await setHash("#/settings/about");
+    await setHash("#/settings/graphics");
+    await wait(200);
+    var enabledRate = document.querySelector(".selector[data-setting=\"frame_rate\"]");
+    check("Frame rate is enabled again when Frame Generation is Off", !!enabledRate && enabledRate.getAttribute("aria-disabled") !== "true",
+      enabledRate ? enabledRate.getAttribute("aria-disabled") : "no selector");
     for (var hudStep = 1; hudStep <= 2; hudStep++) {
       await GT4.backend.call("set_setting", { id: "performance_hud", value: ["off", "fps", "full"][hudStep] });
       await setHash("#/settings/about");
@@ -405,7 +428,7 @@
     check("every Graphics row sits in a section", looseRows === 0, looseRows + " loose rows");
     var firstAdvanced = document.querySelector("[data-section=\"advanced\"] [data-setting]");
     var firstId = firstAdvanced ? firstAdvanced.getAttribute("data-setting") : null;
-    check("the Advanced section holds the advanced rows", firstId === "performance_report", "first " + firstId);
+    check("the Advanced section starts with Performance Report", firstId === "performance_report", "first " + firstId);
     press("ArrowRight");
     await wait(200);
     // Without a remembered row, A enters on the first control of the tab (settings.js focusRow): Monitor, at the top of

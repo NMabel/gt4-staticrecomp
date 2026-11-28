@@ -216,6 +216,8 @@
       page: "basic", group: "graphics", control: "slider",
       values: { min: 0, max: 100, step: 1, unit: "%" },
       default: 50, current: 50 },
+    { id: "vr", label: "VR (experimental)", help: "Plays the game in a SteamVR headset. Frame Generation is unavailable in VR.",
+      page: "basic", group: "display", control: "toggle", values: null, default: false, current: false },
     { id: "monitor", label: "Monitor", help: "The screen the game opens on. The primary monitor is used until you pick another one.",
       page: "basic", group: "display", control: "dropdown", values: [], default: "primary", current: "primary" },
     { id: "resolution", label: "Resolution", help: "The size of the picture, from the sizes your monitor supports. The shape of the screen follows it.",
@@ -231,6 +233,8 @@
       default: "on", current: "on" },
     { visible_when: { id: "renderer", equals: "coregs20" }, id: "performance_hud", label: "Performance HUD", help: "Shows a panel in the corner while you play. FPS only shows just the frame rate. Full shows the names of your graphics card and processor, the frame rate and frame time with a live graph, the game's use of the processor, the graphics card and memory, and the state of the performance report when that is turned on.",
       page: "advanced", control: "dropdown", values: [{ value: "off", label: "Off" }, { value: "fps", label: "FPS only" }, { value: "full", label: "Full" }], default: "off", current: "off" },
+    { visible_when: { id: "renderer", equals: "coregs20" }, id: "frame_generation", label: "Frame Generation", help: "On desktop, generates up to 120 displayed frames per second from the game's 60 rendered frames, while game physics stays at 60 Hz. Your display and VSync can lower the displayed rate. NVIDIA DLSS-G on Vulkan currently does not support VSync; use VSync Off with DLSS-G. Frame generation is unavailable in VR.",
+      page: "advanced", control: "dropdown", values: [{ value: "off", label: "Off" }, { value: "fsr", label: "FSR-FG" }, { value: "dlss", label: "DLSS-FG" }], default: "off", current: "off" },
     { id: "performance_report", label: "Performance report", help: "Records frame timing while you play for bug reports.",
       page: "advanced", control: "toggle", values: null, default: false, current: false },
     { visible_when: { id: "renderer", equals: "coregs20" }, id: "frame_rate", label: "Frame rate (experimental)", help: "60 FPS is the default. The 30 FPS mode is for weaker PCs and is still experimental: races draw 30 frames per second, with the game at full speed and the same physics. Menus stay at 60.", page: "basic", group: null, control: "dropdown", values: [{ value: "60", label: "60 FPS" }, { value: "monitor", label: "Monitor's refresh rate (up to 480 FPS)" }, { value: "120", label: "120 FPS" }, { value: "180", label: "180 FPS" }, { value: "240", label: "240 FPS" }, { value: "300", label: "300 FPS" }, { value: "30", label: "30 FPS" }], default: "60", current: "60", connected: true },
@@ -391,11 +395,19 @@
 
   function tableView() {
     fillDisplayRows();
+    var currentRows = rows.map(function (row) {
+      var copy = JSON.parse(JSON.stringify(row));
+      if (copy.id === "frame_rate") {
+        copy.disabled = findRow("frame_generation").current !== "off";
+      }
+      if (copy.id === "frame_generation" && findRow("vr") && findRow("vr").current) {
+        copy.disabled = true;
+      }
+      return copy;
+    });
     return {
       max_upscale: maxUpscale,
-      rows: [languageRow(), channelRow(), discordRow()].concat(rows.map(function (row) {
-        return JSON.parse(JSON.stringify(row));
-      }))
+      rows: [languageRow(), channelRow(), discordRow()].concat(currentRows)
     };
   }
 

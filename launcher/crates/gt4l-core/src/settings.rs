@@ -132,6 +132,16 @@ const HUD_CHOICES: &[Choice] = &[
     Choice { value: HUD_FULL, label: "Full", selectable: true },
 ];
 
+/// CoreGS 2.0 frame generation providers (TASK-211).
+pub const FRAME_GENERATION_OFF: &str = "off";
+pub const FRAME_GENERATION_FSR: &str = "fsr";
+pub const FRAME_GENERATION_DLSS: &str = "dlss";
+const FRAME_GENERATION_CHOICES: &[Choice] = &[
+    Choice { value: FRAME_GENERATION_OFF, label: "Off", selectable: true },
+    Choice { value: FRAME_GENERATION_FSR, label: "AMD FSR 3.1", selectable: true },
+    Choice { value: FRAME_GENERATION_DLSS, label: "NVIDIA DLSS-G", selectable: true },
+];
+
 const VERIFY_CHOICES: &[Choice] = &[
     Choice { value: "off", label: "Off", selectable: true },
     Choice { value: "100", label: "Every 100th call", selectable: true },
@@ -321,6 +331,16 @@ pub const SETTINGS: &[SettingDef] = &[
                card and memory, and the state of the performance report when that is on.",
         kind: Kind::Choice(HUD_CHOICES),
         default: "off",
+        connected: true,
+    },
+    SettingDef {
+        id: "frame_generation",
+        page: Page::Advanced,
+        group: "Performance",
+        title: "Frame Generation",
+        info: "On desktop, generates up to 120 displayed frames per second from the game's 60 rendered frames, while game physics stays at 60 Hz. Your display and VSync can lower the displayed rate. NVIDIA DLSS-G on Vulkan currently does not support VSync; use VSync Off with DLSS-G. Frame generation is unavailable in VR.",
+        kind: Kind::Choice(FRAME_GENERATION_CHOICES),
+        default: FRAME_GENERATION_OFF,
         connected: true,
     },
     SettingDef {

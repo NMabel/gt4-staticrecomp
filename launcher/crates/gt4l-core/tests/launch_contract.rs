@@ -410,6 +410,38 @@ fn the_performance_hud_is_off_by_default_and_fps_only_or_full_when_chosen() {
 }
 
 #[test]
+fn frame_generation_selects_one_sdk_at_120_output_fps_and_keeps_physics_at_60() {
+    let textures = TextureLocation::default_folder(Path::new("T"));
+    let mut settings = Settings::default();
+    let off = env_map(&launch::coregs20_environment(&settings, None, &textures));
+    assert!(!off.contains_key("GT4_HFR_PROVIDER"), "Off keeps the selected game frame rate behavior");
+    assert_eq!(settings.get("frame_generation"), "off");
+
+    for (choice, provider) in [("fsr", "amd"), ("dlss", "nvidia")] {
+        settings.set("frame_generation", choice).unwrap();
+        let env = env_map(&launch::coregs20_environment(&settings, None, &textures));
+        assert_eq!(env["GT4_HFR_PROVIDER"], provider);
+        assert_eq!(env["GT4_HFR"], "1");
+        assert_eq!(env["GT4_HFR_HZ"], "120");
+        assert_eq!(env["GT4_HFR_REAL"], "0", "SDK provider owns generated pictures");
+        assert!(!env.contains_key("GT4_FRAME_SKIP") && !env.contains_key("GT4_FRAME_SKIP_FORCE"));
+        assert!(launch::coregs20_section(&settings, None, &textures).contains("hw_hfr=1\n"));
+    }
+    settings.set("frame_generation", "off").unwrap();
+    settings.set("frame_rate", "240").unwrap();
+    let regular_hfr = env_map(&launch::coregs20_environment(&settings, None, &textures));
+    assert!(!regular_hfr.contains_key("GT4_HFR_PROVIDER"));
+    assert_eq!(regular_hfr["GT4_HFR_HZ"], "240", "Off restores the user's frame-rate selection");
+
+    settings.set("frame_generation", "fsr").unwrap();
+    settings.set("vr", "on").unwrap();
+    let vr = env_map(&launch::coregs20_environment(&settings, None, &textures));
+    assert!(!vr.contains_key("GT4_HFR_PROVIDER"), "VR keeps its own headset timing path");
+    assert!(!vr.contains_key("GT4_HFR_HZ"));
+    assert!(settings.set("frame_generation", "invalid").is_err());
+}
+
+#[test]
 fn a_stored_performance_hud_on_from_the_toggle_days_reads_as_full() {
     let textures = TextureLocation::default_folder(Path::new("T"));
     let mut settings = Settings::default();

@@ -275,8 +275,21 @@ pub fn coregs20_environment(
     // to 60 itself). In VR the game follows the headset's refresh whatever this row says (GT4_VR=1 turns it on), so the row only
     // keeps the frames-left-out safety there.
     let vr = settings.is_on("vr");
+    let frame_generation = settings.get("frame_generation");
     let frame_rate = settings.get("frame_rate");
-    if frame_rate == "30" && !vr {
+    if frame_generation == crate::settings::FRAME_GENERATION_FSR && !vr {
+        // TASK-211: AMD FSR 3.1 and NVIDIA DLSS-G generate one frame between the game's 60 Hz frames.
+        // Both SDK paths are configured for 120 output FPS; the display/VSync determines how many are shown.
+        variables.insert("GT4_HFR_PROVIDER", "amd".to_string());
+        variables.insert("GT4_HFR", "1".to_string());
+        variables.insert("GT4_HFR_HZ", "120".to_string());
+        variables.insert("GT4_HFR_REAL", "0".to_string());
+    } else if frame_generation == crate::settings::FRAME_GENERATION_DLSS && !vr {
+        variables.insert("GT4_HFR_PROVIDER", "nvidia".to_string());
+        variables.insert("GT4_HFR", "1".to_string());
+        variables.insert("GT4_HFR_HZ", "120".to_string());
+        variables.insert("GT4_HFR_REAL", "0".to_string());
+    } else if frame_rate == "30" && !vr {
         variables.insert("GT4_FRAME_SKIP_FORCE", "2".to_string());
     } else if frame_rate == crate::settings::FRAME_RATE_MONITOR && !vr {
         variables.insert("GT4_HFR", "1".to_string());

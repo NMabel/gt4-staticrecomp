@@ -220,6 +220,12 @@ pub fn settings_table_with_monitors(
             "performance_hud" => row["visible_when"] = json!({ "id": "renderer", "equals": gt4l_core::settings::CORE_GS_20 }),
             // CoreGS 2.0's own (GSdx has neither).
             "gs_thread" | "vr" => row["visible_when"] = json!({ "id": "renderer", "equals": gt4l_core::settings::CORE_GS_20 }),
+            "frame_generation" => {
+                row["visible_when"] = json!({ "id": "renderer", "equals": gt4l_core::settings::CORE_GS_20 });
+                if settings.is_on("vr") {
+                    row["disabled"] = json!(true);
+                }
+            }
             _ => {}
         }
         // PC VR: the headset decides the window and the render resolution (launch::vr_session); these rows wait for VR off.
@@ -245,6 +251,7 @@ pub fn settings_table_with_monitors(
             if let Some(definition) = gt4l_core::settings::definition("frame_rate") {
                 let mut skip = launcher_row(definition, settings);
                 skip["visible_when"] = json!({ "id": "renderer", "equals": gt4l_core::settings::CORE_GS_20 });
+                skip["disabled"] = json!(settings.get("frame_generation") != gt4l_core::settings::FRAME_GENERATION_OFF);
                 rows.push(skip);
             }
             if let Some(definition) = gt4l_core::settings::definition("present_thread") {
@@ -1195,6 +1202,23 @@ mod table_tests {
         let values: Vec<&str> = hud["values"].as_array().unwrap().iter().map(|value| value["value"].as_str().unwrap()).collect();
         assert_eq!(values, ["off", "fps", "full"]);
         assert_eq!(hud["visible_when"]["equals"], gt4l_core::settings::CORE_GS_20);
+        let generation = row(&table, "frame_generation");
+        assert_eq!(generation["page"], "advanced");
+        assert_eq!(generation["current"], "off");
+        assert_eq!(generation["visible_when"]["equals"], gt4l_core::settings::CORE_GS_20);
+        let ids = ids(&table);
+        assert_eq!(ids[ids.iter().position(|id| id == "performance_hud").unwrap() + 1], "frame_generation");
+        assert_eq!(row(&table, "frame_rate")["disabled"], false);
+
+        let mut selected = Settings::default();
+        selected.set("frame_generation", "fsr").unwrap();
+        let enabled = settings_table(&selected, &Controls::default());
+        assert_eq!(row(&enabled, "frame_rate")["disabled"], true);
+        selected.set("frame_generation", "off").unwrap();
+        let restored = settings_table(&selected, &Controls::default());
+        assert_eq!(row(&restored, "frame_rate")["disabled"], false);
+        selected.set("vr", "on").unwrap();
+        assert_eq!(row(&settings_table(&selected, &Controls::default()), "frame_generation")["disabled"], true);
     }
 
     #[test]
