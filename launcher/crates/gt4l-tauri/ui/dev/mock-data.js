@@ -216,7 +216,7 @@
       page: "basic", group: "graphics", control: "slider",
       values: { min: 0, max: 100, step: 1, unit: "%" },
       default: 50, current: 50 },
-    { id: "vr", label: "VR (experimental)", help: "Plays the game in a SteamVR headset. Frame Generation is unavailable in VR.",
+    { visible_when: { id: "renderer", equals: "coregs20" }, id: "vr", label: "VR (experimental)", help: "Plays the game in a SteamVR headset. Frame Generation is unavailable in VR.",
       page: "basic", group: "display", control: "toggle", values: null, default: false, current: false },
     { id: "monitor", label: "Monitor", help: "The screen the game opens on. The primary monitor is used until you pick another one.",
       page: "basic", group: "display", control: "dropdown", values: [], default: "primary", current: "primary" },

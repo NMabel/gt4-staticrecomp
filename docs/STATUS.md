@@ -5,16 +5,17 @@
 Candidate launcher built from `task/211-launcher-frame-generation`, based on `task/coregs-fps-launcher`; [PR #1](https://github.com/NMabel/gt4-staticrecomp/pull/1) is open against that branch.
 Advanced > Frame Generation offers Off, FSR-FG and DLSS-FG. The CoreGS launch contract selects the requested
 provider at 120 output FPS, leaves game physics at 60 Hz, and disables Frame rate (Experimental) while a provider
-is selected. DLSS-G on Vulkan is documented as VSync Off only. The portable Release build was copied beside the
-existing launcher as `GT4Recomp-FrameGeneration-test.exe`; the existing executable and install contents were not
-replaced. Build SHA-256: `d9cc75b43e58ab1193bdd12ea5516ec6082b17f681a59e0b60a8b52113dbbd33`.
+is selected. DLSS-G on Vulkan is documented as VSync Off only. The latest portable Release build was copied beside the
+existing launcher as `GT4Recomp-FrameGeneration-test-verified.exe`; the earlier test copy and installed executable
+were not replaced. Build SHA-256: `ba43a3d00005874b7f85c6bd2414550c10061888d5ad601113934c341cf050a1`.
 
 - **Checks:** `cargo test --workspace` passed; browser nav suite **265/265** passed; headless Edge confirmed the
   selector in en-US and pt-BR and Frame rate disabled while FSR-FG is selected; locale files have matching 933 keys.
 - **Owner test pending:** compare FSR-FG and DLSS-FG with VSync off, then AMD with VSync on. Expected output is up to
   120 FPS with simulation at 60 Hz; a 75 Hz display may show 75 synchronized frames when VSync is on. Do not use
   DLSS-G with VSync on under the current Vulkan integration.
-- Full DOM focus-check did not finish under headless Edge; the focused browser checks and navigation suite passed.
+- Full DOM focus-check passed in headless Edge: **418/418 en-US** and **425/425 pt-BR**. The dev mock follows the
+  CoreGS-only VR visibility rule, and the translation check accepts the grammatical feminine form in Portuguese.
 - Journal: [2026-11-28](journal/2026-11-28.md).
 
 ## TASK-208 PGO: the rc16 distribution build, PGO + ThinLTO for both games (owner, 2026-11-08/09)

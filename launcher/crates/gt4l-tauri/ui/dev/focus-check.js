@@ -367,7 +367,8 @@
       hudNode().getAttribute("aria-valuetext") === hudWords[0], hudNode() ? hudNode().getAttribute("aria-valuetext") : "no selector");
     function frameGenerationNode() { return document.querySelector(".selector[data-setting=\"frame_generation\"]"); }
     var fgChoices = ["off", "fsr", "dlss"].map(function (value) { return T("choice.frame_generation." + value); });
-    check("Frame Generation labels are translated", fgChoices[0] === T("settings.off") && fgChoices[1] === "FSR-FG" && fgChoices[2] === "DLSS-FG", fgChoices.join("|"));
+    check("Frame Generation labels are translated", fgChoices.every(function (word) { return word && word.indexOf("choice.") !== 0; }) &&
+      fgChoices[1] === "FSR-FG" && fgChoices[2] === "DLSS-FG", fgChoices.join("|"));
     check("Frame Generation is directly below the Performance HUD in Advanced", !!frameGenerationNode() &&
       !!frameGenerationNode().closest("[data-section=\"advanced\"]") &&
       hudNode().compareDocumentPosition(frameGenerationNode()) & Node.DOCUMENT_POSITION_FOLLOWING,
