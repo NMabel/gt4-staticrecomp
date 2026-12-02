@@ -23,6 +23,7 @@ int prepare_shaders_main() {
   _putenv_s("GT4_HW_SCALE", "1");
   _putenv_s("GT4_HW_CORE", "2");
   _putenv_s("GT4_HW_TEXTURES", "");
+  _putenv_s("GT4_VR", "0");  // PC VR: the launcher's VR switch is for the session, not for this compile (no headset session)
   Options options;
   try {
     options = parse_options([](const char *name) -> const char * { return std::getenv(name); });

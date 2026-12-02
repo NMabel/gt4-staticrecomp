@@ -760,7 +760,16 @@ WheelConfig parse_wheel_config(std::string_view text, const std::string &source_
               fail(source_name, line_no, "ffb strength must be between 0.0 and 2.0");
             config.ffb.strength = s;
           } else if (key == "centering_spring") {
-            const double s = parse_double_token(value, source_name, line_no, "centering_spring");
+            // The 1.3.0-rc16 launcher writes "off" or "game" (TASK-192); this older game reads them too: "off" is no
+            // spring, "game" the default amount. A number (1.2.x files) still sets the amount.
+            const std::string_view spring_token = trim(value);
+            double s = 0.0;
+            if (spring_token == "\"off\"" || spring_token == "false")
+              s = 0.0;
+            else if (spring_token == "\"game\"" || spring_token == "true")
+              s = 0.25;
+            else
+              s = parse_double_token(value, source_name, line_no, "centering_spring");
             if (s < 0.0 || s > 1.0)
               fail(source_name, line_no, "ffb centering_spring must be between 0.0 and 1.0");
             config.ffb.centering_spring = s;

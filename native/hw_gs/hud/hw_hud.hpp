@@ -46,6 +46,12 @@ struct SessionFacts {
   std::string gpu_name;
   std::string scale;  // the render scale's multiplier as text ("3"); empty when not known
   std::uint32_t output_width = 0, output_height = 0;
+  // PC VR (a session with a headset): the two lines of kVrLineCount. With `vr` set the multiplier is not shown (the resolutions are).
+  bool vr = false;
+  std::uint32_t vr_eye_width = 0, vr_eye_height = 0;           // each eye's picture as sent to OpenXR (0: none yet)
+  bool vr_screen = false;                                      // that picture went to the virtual screen (menus), not the eyes
+  std::uint32_t vr_asked_width = 0, vr_asked_height = 0;       // the per-eye size SteamVR asks for (its resolution setting)
+  std::uint32_t vr_refresh_hz = 0;                             // the headset's refresh rate (0: not known)
 };
 
 struct FrameWindow {
@@ -85,6 +91,9 @@ struct Line {
 // The HUD's text. Fits `columns` characters per line; a long graphics card name is cut.
 inline constexpr int kColumns = 34;
 inline constexpr std::size_t kLineCount = 7;
+// PC VR: two more lines under the seven, "VR eye:  W x H [2 eyes N MP]" (each eye as sent to the headset, and both eyes' pixels) and
+// "SteamVR: W x H /eye  N Hz" (the per-eye size SteamVR's resolution setting asks for, and the headset's refresh rate).
+inline constexpr std::size_t kVrLineCount = 2;
 std::vector<Line> hud_lines(const SessionFacts &facts, const FrameWindow &frames, const SystemReading &system);
 
 class Canvas {
@@ -93,7 +102,8 @@ public:
   static constexpr double kGraphTopMs = 50.0;
   static constexpr int kGraphRows = 5;
 
-  explicit Canvas(GlyphAtlas atlas);
+  // `line_count`: the text lines the panel holds (kLineCount, or kLineCount + kVrLineCount with a headset).
+  explicit Canvas(GlyphAtlas atlas, std::size_t line_count = kLineCount);
 
   int width() const { return width_; }
   int height() const { return height_; }
@@ -102,7 +112,7 @@ public:
 
   // The first row and the number of rows of the text and of the graph.
   int text_top() const { return padding_; }
-  int text_rows() const { return static_cast<int>(kLineCount) * atlas_.cell_height; }
+  int text_rows() const { return static_cast<int>(line_count_) * atlas_.cell_height; }
   int graph_top() const { return graph_top_; }
   int graph_rows() const { return graph_height_; }
   int graph_left() const { return padding_; }
@@ -120,6 +130,7 @@ private:
   void blend(int x, int y, std::uint32_t colour, std::uint32_t coverage);
 
   GlyphAtlas atlas_;
+  std::size_t line_count_ = kLineCount;
   int padding_ = 0, width_ = 0, height_ = 0, graph_top_ = 0, graph_height_ = 0;
   std::vector<std::uint32_t> pixels_;
 };

@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -28,6 +29,17 @@ public:
 
   // From whichever thread presents.
   void note_present();
+
+  // PC VR: the live facts of a session with a headset (any thread; the text shows them at its next refresh). The first call adds the
+  // two VR lines to the panel.
+  void set_scale(std::string scale);
+  void set_vr(std::uint32_t eye_width, std::uint32_t eye_height, bool screen, std::uint32_t asked_width, std::uint32_t asked_height,
+              std::uint32_t refresh_hz);
+  // PC VR: the same panel for the headset, drawn at its own text height (`font_pixels`, so it stays sharp whatever the window's size)
+  // and handed to `sink` about 20 times a second while the HUD is shown: 0xAABBGGRR premultiplied pixels, row by row. Set before the
+  // first record (the sink runs on the presenting thread).
+  using PanelSink = std::function<void(const std::uint32_t *pixels, std::uint32_t width, std::uint32_t height)>;
+  void set_panel_sink(PanelSink sink, int font_pixels);
 
   // Draws the HUD over `target`, which is in TRANSFER_DST_OPTIMAL before and after. Recorded outside a render pass. A failure turns
   // the HUD off for the session with a line in the log: the game goes on.
@@ -64,7 +76,7 @@ private:
   void *window_;
   SessionFacts facts_;
 
-  std::mutex mutex_;  // times_ and reading_: the presenting thread and the sampler thread
+  std::mutex mutex_;  // times_, reading_ and facts_: the presenting thread, the sampler thread and the setters
   FrameTimes times_;
   SystemReading reading_;
   const std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
@@ -73,6 +85,14 @@ private:
   bool failed_ = false;
   std::unique_ptr<Canvas> canvas_;
   int font_pixels_ = 0;
+  std::size_t canvas_line_count_ = 0;
+  // The headset's copy (set_panel_sink): its own canvas, the text last drawn, and when it is next handed over.
+  PanelSink panel_sink_;
+  int sink_font_pixels_ = 0;
+  std::unique_ptr<Canvas> sink_canvas_;
+  std::size_t sink_line_count_ = 0;
+  std::vector<Line> last_lines_;
+  double next_sink_ms_ = 0.0;
   double next_text_ms_ = 0.0;
   std::vector<float> intervals_;
   bool image_ready_ = false;

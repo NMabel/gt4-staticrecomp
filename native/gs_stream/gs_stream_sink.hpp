@@ -53,6 +53,9 @@ struct InProcessSink {
   // GS-STREAM-PROTOCOL 6.7): fill = the largest centred rectangle of ratio_millionths / 1e6 (0 = the whole window);
   // false = the game's 16:9 pillarbox. Called on the EE thread when the wanted mode changes.
   void (*display_aspect)(bool fill, std::uint32_t ratio_millionths) = nullptr;
+  // PC VR dual stereo (docs/VR.md): the EE has just finished the chain of one eye's render pass; the next records belong to the
+  // other eye. In stream order, on the EE thread like the records around it. Null: not supported (then it is never called).
+  void (*eye_boundary)(std::uint32_t eye) = nullptr;
   // End of the run: wait for the GPU and print the session summary.
   void (*finish)(std::FILE *output) = nullptr;
   // IN-461 (direct GS intake): VU1 job `job` belongs at this point of the GS stream; the GS worker executes its GIF

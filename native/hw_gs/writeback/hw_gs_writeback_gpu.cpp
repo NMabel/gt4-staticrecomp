@@ -1363,7 +1363,10 @@ struct GpuDrawer::Impl {
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &cmd;
-    if (!check(gt4_hw_vkQueueSubmit(queue, 1, &submit, fence), "vkQueueSubmit", error)) return false;
+    {
+        const std::lock_guard<std::mutex> queueLock(GraphicsQueueMutex());  // shared with CORE2 and the backend
+        if (!check(gt4_hw_vkQueueSubmit(queue, 1, &submit, fence), "vkQueueSubmit", error)) return false;
+    }
     gt4_hw_vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
     gt4_hw_vkResetFences(device, 1, &fence);
     return true;
@@ -2386,7 +2389,10 @@ bool GpuDrawer::Impl::submit(bool wait, std::string &error) {
     submitInfo.commandBufferCount = 1;
     submitInfo.pCommandBuffers = &cmd;
     gt4_hw_vkResetFences(device, 1, &fence);
-    if (!check(gt4_hw_vkQueueSubmit(queue, 1, &submitInfo, fence), "vkQueueSubmit", error)) return false;
+    {
+        const std::lock_guard<std::mutex> queueLock(GraphicsQueueMutex());  // shared with CORE2 and the backend
+        if (!check(gt4_hw_vkQueueSubmit(queue, 1, &submitInfo, fence), "vkQueueSubmit", error)) return false;
+    }
     recording = false;
     inFlight = true;
     ++stats.submissions;

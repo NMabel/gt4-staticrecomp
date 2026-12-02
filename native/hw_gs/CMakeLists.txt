@@ -82,7 +82,7 @@ foreach(hw_writeback_test IN ITEMS hw_flat_provoking hw_sprite_corners hw_presen
         hw_gpu_equivalence_scissor hw_gpu_raster_blend hw_gpu_raster_pabe hw_gpu_raster_atest
         hw_gpu_raster_date hw_gpu_raster_frame hw_gpu_gouraud_report
         hw_gpu_writeback_aliased_depth hw_readback_pending_draw hw_replay_parity_double_buffer
-        hw_presentation_field_phase hw_cache_equals_writeback hw_scale_exact hw_postfx_fxaa hw_scale_display_shadow hw_scale_fullscreen_passes hw_scale_interlaced_present hw_core2_interlaced_present hw_core2_cpu_sprites hw_core2_gpu_clut hw_core2_drawn_page_test hw_core2_width_grace hw_core2_glm_memo hw_core2_patch_bits hw_core2_patch_blocks hw_core2_over_target_memo hw_core2_mipmaps hw_core2_present_scale hw_core2_forced_bilinear hw_core2_specialised hw_core2_upload_memo hw_core2_depth_clear hw_core2_scanmsk hw_core2_display_memory hw_core2_shader_cache hw_core2_prepare_shaders hw_core2_shader_guard hw_core2_whole_clears hw_core2_rop hw_core2_road_sheen hw_core2_delayed_downloads hw_core2_compute_fills hw_core2_self_texture hw_core2_texture_replacement hw_core2_overlap_order
+        hw_presentation_field_phase hw_cache_equals_writeback hw_scale_exact hw_postfx_fxaa hw_scale_display_shadow hw_scale_fullscreen_passes hw_scale_interlaced_present hw_core2_interlaced_present hw_core2_cpu_sprites hw_core2_gpu_clut hw_core2_drawn_page_test hw_core2_width_grace hw_core2_glm_memo hw_core2_patch_bits hw_core2_patch_blocks hw_core2_over_target_memo hw_core2_mipmaps hw_core2_present_scale hw_core2_forced_bilinear hw_core2_specialised hw_core2_upload_memo hw_core2_depth_clear hw_core2_scanmsk hw_core2_display_memory hw_core2_shader_cache hw_core2_prepare_shaders hw_core2_shader_guard hw_core2_whole_clears hw_core2_rop hw_core2_road_sheen hw_core2_delayed_downloads hw_core2_rescale hw_core2_compute_fills hw_core2_self_texture hw_core2_texture_replacement hw_core2_overlap_order
         hw_scale_target_extent
         hw_tone_hle_exact
         hw_glm_decode hw_glm_swizzle hw_glm_clut hw_glm_unswizzle hw_glm_upload_merge
@@ -114,6 +114,61 @@ target_include_directories(gt4_hw_backend PRIVATE "${GT4_HW_VULKAN_SDK}/Include"
 target_link_libraries(gt4_hw_backend PUBLIC gt4_hw_hud gt4_hw_options gt4_pacing gt4_hw_writeback gt4_hw_vulkan_loader "${GT4_HW_VULKAN_SDK}/Lib/vulkan-1.lib")
 target_compile_options(gt4_hw_backend PRIVATE /W4)
 target_compile_definitions(gt4_hw_backend PRIVATE _CRT_SECURE_NO_WARNINGS)
+
+# PC VR through OpenXR (docs/VR.md). The settings rules are pure and always tested; the OpenXR bridge is built only when
+# GT4_OPENXR_SDK names the Khronos loader package (include/, x64/lib/openxr_loader.lib, x64/bin/openxr_loader.dll, Apache-2.0
+# or MIT). The loader is delay-loaded: without the DLL, or with GT4_VR unset, the game starts and runs exactly as before.
+add_library(gt4_vr_settings STATIC ../vr/vr_settings.cpp ../vr/vr_menu.cpp)
+target_include_directories(gt4_vr_settings PUBLIC ../vr)
+target_compile_options(gt4_vr_settings PRIVATE /W4)
+target_compile_definitions(gt4_vr_settings PRIVATE _CRT_SECURE_NO_WARNINGS)
+add_executable(vr_settings_fixture ../vr/vr_settings_fixture.cpp)
+target_link_libraries(vr_settings_fixture PRIVATE gt4_vr_settings)
+target_compile_options(vr_settings_fixture PRIVATE /W4)
+add_test(NAME native_vr_settings COMMAND vr_settings_fixture)
+add_executable(vr_menu_fixture ../vr/vr_menu_fixture.cpp)
+target_link_libraries(vr_menu_fixture PRIVATE gt4_vr_settings)
+target_compile_options(vr_menu_fixture PRIVATE /W4)
+add_test(NAME native_vr_menu COMMAND vr_menu_fixture)
+add_executable(vr_camera_fixture ../vr/vr_camera_fixture.cpp ../vr/vr_camera.cpp)
+target_compile_options(vr_camera_fixture PRIVATE /W4)
+add_test(NAME native_vr_camera COMMAND vr_camera_fixture)
+add_executable(vr_shake_fixture ../vr/vr_shake_fixture.cpp ../vr/vr_shake.cpp)
+target_compile_options(vr_shake_fixture PRIVATE /W4)
+add_test(NAME native_vr_shake COMMAND vr_shake_fixture)
+add_executable(vr_pose_pairing_fixture ../vr/vr_pose_pairing_fixture.cpp)
+target_compile_options(vr_pose_pairing_fixture PRIVATE /W4)
+add_test(NAME native_vr_pose_pairing COMMAND vr_pose_pairing_fixture)
+add_executable(vr_resolution_change_fixture ../vr/vr_resolution_change_fixture.cpp)
+target_compile_options(vr_resolution_change_fixture PRIVATE /W4)
+add_test(NAME native_vr_resolution_change COMMAND vr_resolution_change_fixture)
+add_executable(core2_cabin_fixture core2/core2_cabin_fixture.cpp)
+target_link_libraries(core2_cabin_fixture PRIVATE gt4_hw_core)
+target_compile_options(core2_cabin_fixture PRIVATE /W4)
+add_test(NAME hw_core2_cabin COMMAND core2_cabin_fixture)
+set(GT4_OPENXR_SDK "" CACHE PATH "OpenXR loader package for PC VR; empty = built without VR")
+if(GT4_OPENXR_SDK)
+    if(NOT EXISTS "${GT4_OPENXR_SDK}/include/openxr/openxr.h" OR NOT EXISTS "${GT4_OPENXR_SDK}/x64/lib/openxr_loader.lib")
+        message(FATAL_ERROR "GT4_OPENXR_SDK=${GT4_OPENXR_SDK} is not an OpenXR loader package (include/, x64/lib/)")
+    endif()
+    # Depth stereo's eye pass (vr_stereo.comp), compiled by the pinned glslangValidator into a header of SPIR-V words.
+    set(GT4_VR_STEREO_SPV "${CMAKE_CURRENT_BINARY_DIR}/vr/vr_stereo_spv.h")
+    add_custom_command(OUTPUT "${GT4_VR_STEREO_SPV}"
+        COMMAND "${GT4_HW_GLSLANG}" -V --target-env vulkan1.2 --vn vr_stereo_spv -o "${GT4_VR_STEREO_SPV}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/../vr/vr_stereo.comp"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../vr/vr_stereo.comp" VERBATIM)
+    add_library(gt4_vr_openxr STATIC ../vr/vr_openxr.cpp ../vr/vr_stereo.cpp "${GT4_VR_STEREO_SPV}")
+    target_include_directories(gt4_vr_openxr PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/vr")
+    target_include_directories(gt4_vr_openxr PUBLIC ../vr "${GT4_OPENXR_SDK}/include" "${GT4_HW_VULKAN_SDK}/Include")
+    target_link_libraries(gt4_vr_openxr PUBLIC gt4_vr_settings gdi32 "${GT4_OPENXR_SDK}/x64/lib/openxr_loader.lib" delayimp
+        "${GT4_HW_VULKAN_SDK}/Lib/vulkan-1.lib")
+    target_link_options(gt4_vr_openxr INTERFACE /DELAYLOAD:openxr_loader.dll)
+    target_compile_options(gt4_vr_openxr PRIVATE /W4 -Wno-missing-field-initializers)
+    target_compile_definitions(gt4_vr_openxr PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_compile_definitions(gt4_hw_backend PRIVATE GT4_VR_OPENXR)
+    target_link_libraries(gt4_hw_backend PUBLIC gt4_vr_openxr)
+    set(GT4_OPENXR_LOADER_DLL "${GT4_OPENXR_SDK}/x64/bin/openxr_loader.dll" CACHE INTERNAL "")
+endif()
 
 add_executable(hw_options_fixture hw_options_fixture.cpp)
 target_link_libraries(hw_options_fixture PRIVATE gt4_hw_options)

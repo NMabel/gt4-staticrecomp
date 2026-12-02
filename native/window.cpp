@@ -1,4 +1,5 @@
 #include "window.hpp"
+#include "perf_hud_toggle.hpp"
 #include "race_display.hpp"
 #include "race_widescreen.hpp"
 #include "display_aspect.hpp"
@@ -39,13 +40,18 @@
 #include <cwchar>
 #include <memory>
 #include <stdexcept>
+#include "gpu_memory_log.hpp"
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef GT4_VR_OPENXR
+#include "vr/vr_openxr.hpp"
+#endif
 
 namespace {
 constexpr wchar_t window_title[] = L"Gran Turismo 4";
 HWND game_window = nullptr;
+bool window_output_given = false;  // GT4_OUTPUT_SIZE came with the start (the launcher leaves it out with VR on)
 bool surface_attached = false;
 bool closing = false;
 std::uint64_t input_vblank = 0;  // guest VBlanks so far (input recording, pacing, diagnostics)
@@ -387,6 +393,36 @@ void set_fullscreen(bool enabled) {
                SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER);
 }
 
+#ifdef GT4_VR_OPENXR
+// PC VR without the launcher's Resolution (greyed out there with VR on, so no GT4_OUTPUT_SIZE): the window takes the shape of one
+// headset eye at the per-eye size SteamVR asks for, shrunk with its shape to fit the work area of its monitor, centred there. A
+// fullscreen start stays fullscreen.
+void fit_window_to_headset_eye() {
+  std::uint32_t eye_width = 0, eye_height = 0;
+  if (window_output_given || fullscreen_state.fullscreen() || !gt4::vr::active() ||
+      !gt4::vr::recommended_eye_size(eye_width, eye_height)) {
+    return;
+  }
+  MONITORINFO monitor{};
+  monitor.cbSize = sizeof monitor;
+  if (!GetMonitorInfoW(MonitorFromWindow(game_window, MONITOR_DEFAULTTONEAREST), &monitor))
+    return;
+  RECT frame{0, 0, 0, 0};
+  AdjustWindowRectEx(&frame, WS_OVERLAPPEDWINDOW, FALSE, 0);
+  const RECT work = monitor.rcWork;
+  const auto client = gt4::window_mode::fit_client(eye_width, eye_height, (work.right - work.left) - (frame.right - frame.left),
+                                                   (work.bottom - work.top) - (frame.bottom - frame.top));
+  RECT bounds{0, 0, client.width, client.height};
+  if (!AdjustWindowRectEx(&bounds, WS_OVERLAPPEDWINDOW, FALSE, 0))
+    return;
+  const int width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+  const auto box = gt4::window_mode::centred(to_rect(work), width, height);
+  SetWindowPos(game_window, nullptr, box.left, box.top, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+  std::fprintf(stderr, "[window] PC VR: one eye's shape (SteamVR asks for %ux%u per eye), client %dx%d\n", eye_width, eye_height,
+               client.width, client.height);
+}
+#endif
+
 LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM first,
                                   LPARAM second) {
   if (input_recorder.active() && message == WM_KEYDOWN && first == VK_F9) {
@@ -676,7 +712,24 @@ void on_vblank() {
     capture->service();
 #endif
   std::uint16_t buttons = 0;
+  gt4::gpu_memory_log::tick();  // a line about the video memory once a minute
   const bool focused = GetForegroundWindow() == game_window;
+  // The controller and the racing wheel keep working with the headset on: SteamVR, not the game's window, is in front then
+  // (the keyboard stays tied to the window's focus, so typing elsewhere never drives the car).
+  bool devices_focused = focused;
+#ifdef GT4_VR_OPENXR
+  devices_focused = focused || gt4::vr::active();
+#endif
+  {
+    // F3: the performance HUD on or off (works without the window's focus, for a player in a headset).
+    static bool f3_was_down = false;
+    const bool f3_down = (GetAsyncKeyState(VK_F3) & 0x8000) != 0;
+    if (f3_down && !f3_was_down) {
+      gt4::perf_hud::visible = !gt4::perf_hud::visible;
+      std::fprintf(stderr, "[hud] performance HUD %s (F3)\n", gt4::perf_hud::visible ? "shown" : "hidden");
+    }
+    f3_was_down = f3_down;
+  }
   if (focused) {
     // Keyboard bindings come from the controls table (defaults match the old fixed map).
     // Alt+Enter toggles fullscreen: while Alt is held, Enter is not Start.
@@ -688,24 +741,44 @@ void on_vblank() {
         buttons |= binding.button_mask;
     }
   }
+  // Scripted presses (--press) drive the game until the last one ends; from then on the player's keys and controller do (a test
+  // script can bring the game to the race and hand it over).
+  static const std::uint64_t presses_end = [] {
+    std::uint64_t end = 0;
+    for (const auto &p : ps2::g_options.presses) end = std::max<std::uint64_t>(end, p.frame + p.frames);
+    return end;
+  }();
+  const bool scripted = !ps2::g_options.presses.empty() && input_vblank < presses_end;
   if (input_player) {
     apply_pad(input_player->at(input_vblank));
-  } else if (ps2::g_options.presses.empty()) {
+  } else if (!scripted) {
     // The wheel resolves which devices it owns first, so the gamepad path never reads them too.
     if (wheel_controller) {
-      wheel_controller->prepare(focused);
+      wheel_controller->prepare(devices_focused);
       controller->set_excluded_devices(wheel_controller->owned_device_ids());
     }
-    PadState pad = controller->poll(focused, buttons);
+    PadState pad = controller->poll(devices_focused, buttons);
     if (wheel_controller)
       wheel_controller->merge_prepared(pad);
+#ifdef GT4_VR_OPENXR
+    // PC VR (docs/VR.md): while the in-headset menu (F2) is open it takes the pad, and the game sees a neutral one.
+    if (gt4::vr::handle_menu_input(pad.buttons))
+      pad = PadState{};
+#endif
     apply_pad(pad);
     input_recorder.vblank(input_vblank, pad);
-    if (focused)
+    if (devices_focused)
       controller->rumble(ps2::pad_rumble());
     if (wheel_controller)
-      wheel_controller->rumble(focused, ps2::pad_rumble());
+      wheel_controller->rumble(devices_focused, ps2::pad_rumble());
   }
+#ifdef GT4_VR_OPENXR
+  else if (!input_player) {
+    // Scripted presses (--press) drive the game for now; the F2 menu still reads the player's keys and controller, so a scripted test run
+    // can be tuned from the headset (the game keeps the scripted input).
+    gt4::vr::handle_menu_input(controller->poll(devices_focused, buttons).buttons);
+  }
+#endif
   if (audio_output) {
     // Paced mode: move ring data to the device without waiting.
     audio_output->pump();
@@ -798,6 +871,7 @@ bool open_window(bool fullscreen) {
   // exits).
   gt4::display_aspect::configured_setting();
   const gt4::display_aspect::OutputSize output = gt4::display_aspect::configured_output_size();
+  window_output_given = output.known();
   std::string monitor_device;
   try {
     monitor_device = gt4::window_mode::parse_monitor(std::getenv("GT4_MONITOR"));
@@ -986,6 +1060,9 @@ int run_window(const std::function<int()> &emulate) {
     surface_attached = true;
     renderer_client_width = static_cast<std::uint32_t>(bounds.right);
     renderer_client_height = static_cast<std::uint32_t>(bounds.bottom);
+#ifdef GT4_VR_OPENXR
+    fit_window_to_headset_eye();  // the headset is known now (the renderer started VR); the size message rebuilds the swapchain
+#endif
     // The presentation is 16:9 pillarbox; TASK-080 fills the screen in the race view at other ratios.
     ps2::gs::gpu::set_widescreen(true);
     gt4::display_aspect::set_presentation_sink(present_race_view);

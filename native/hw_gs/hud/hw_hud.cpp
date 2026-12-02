@@ -95,7 +95,7 @@ void FrameTimes::recent_intervals(std::vector<float> &out, std::size_t count) co
 
 std::vector<Line> hud_lines(const SessionFacts &facts, const FrameWindow &frames, const SystemReading &system) {
   std::vector<Line> lines;
-  lines.reserve(kLineCount);
+  lines.reserve(kLineCount + kVrLineCount);
 
   char size[32];
   std::snprintf(size, sizeof size, "[%ux%u]", facts.output_width, facts.output_height);
@@ -105,7 +105,11 @@ std::vector<Line> hud_lines(const SessionFacts &facts, const FrameWindow &frames
   lines.push_back(Line{{Segment{name, kWhite}}, Segment{size, kDim}});
 
   std::string renderer = "CoreGS 2.0";
-  if (!facts.scale.empty()) renderer += "  " + facts.scale + "x";
+  if (facts.vr) {
+    renderer += "  VR";  // the resolutions are on the VR lines, not as a multiplier
+  } else if (!facts.scale.empty()) {
+    renderer += "  " + facts.scale + "x";
+  }
   std::string refresh;
   if (system.refresh_hz != 0) refresh = std::to_string(system.refresh_hz) + "Hz";
   lines.push_back(Line{{Segment{renderer, kWhite}}, Segment{refresh, kDim}});
@@ -127,10 +131,38 @@ std::vector<Line> hud_lines(const SessionFacts &facts, const FrameWindow &frames
   lines.push_back(Line{{Segment{"GPU:   " + percent_text(system.gpu_percent), kGreen}}, Segment{}});
   lines.push_back(Line{{Segment{"Mem:   " + memory_text(system.memory_mb), kWhite}},
                        Segment{"VRAM: " + memory_text(system.video_memory_mb), kWhite}});
+  if (facts.vr) {
+    char eye[48], total[32], asked[48], hz[16];
+    if (facts.vr_eye_width != 0 && facts.vr_eye_height != 0 && facts.vr_screen) {
+      std::snprintf(eye, sizeof eye, "VR screen: %ux%u", facts.vr_eye_width, facts.vr_eye_height);
+      total[0] = '\0';
+    } else if (facts.vr_eye_width != 0 && facts.vr_eye_height != 0) {
+      std::snprintf(eye, sizeof eye, "VR eye: %ux%u", facts.vr_eye_width, facts.vr_eye_height);
+      // Both eyes together as a pixel count (2026-11-27: "[2W x H]", the side-by-side rectangle, read as a wrong total because
+      // only the width doubles; a W x 2H figure would be wrong too, twice the pixels).
+      const double megapixels = 2.0 * static_cast<double>(facts.vr_eye_width) * static_cast<double>(facts.vr_eye_height) / 1.0e6;
+      std::snprintf(total, sizeof total, "[2 eyes %.1f MP]", megapixels);
+    } else {
+      std::snprintf(eye, sizeof eye, "VR eye: --");
+      total[0] = '\0';
+    }
+    lines.push_back(Line{{Segment{eye, kGreen}}, Segment{total, kDim}});
+    if (facts.vr_asked_width != 0 && facts.vr_asked_height != 0) {
+      std::snprintf(asked, sizeof asked, "SteamVR: %ux%u /eye", facts.vr_asked_width, facts.vr_asked_height);
+    } else {
+      std::snprintf(asked, sizeof asked, "SteamVR: --");
+    }
+    if (facts.vr_refresh_hz != 0) {
+      std::snprintf(hz, sizeof hz, "%uHz", facts.vr_refresh_hz);
+    } else {
+      hz[0] = '\0';
+    }
+    lines.push_back(Line{{Segment{asked, kWhite}}, Segment{hz, kDim}});
+  }
   return lines;
 }
 
-Canvas::Canvas(GlyphAtlas atlas) : atlas_(std::move(atlas)) {
+Canvas::Canvas(GlyphAtlas atlas, std::size_t line_count) : atlas_(std::move(atlas)), line_count_(line_count) {
   padding_ = std::max(4, atlas_.cell_height / 2);
   graph_height_ = kGraphRows * atlas_.cell_height;
   width_ = kColumns * atlas_.cell_width + 2 * padding_;

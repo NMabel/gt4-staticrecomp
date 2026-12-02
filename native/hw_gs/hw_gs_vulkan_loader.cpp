@@ -62,6 +62,7 @@ void resolve_headless(VkInstance instance, std::vector<std::string> &missing) {
   resolve(gt4_hw_vkDestroyInstance, instance, "vkDestroyInstance", missing);
   resolve(gt4_hw_vkDestroySemaphore, instance, "vkDestroySemaphore", missing);
   resolve(gt4_hw_vkDeviceWaitIdle, instance, "vkDeviceWaitIdle", missing);
+  resolve(gt4_hw_vkQueueWaitIdle, instance, "vkQueueWaitIdle", missing);
   resolve(gt4_hw_vkEndCommandBuffer, instance, "vkEndCommandBuffer", missing);
   resolve(gt4_hw_vkEnumerateDeviceExtensionProperties, instance, "vkEnumerateDeviceExtensionProperties", missing);
   resolve(gt4_hw_vkEnumeratePhysicalDevices, instance, "vkEnumeratePhysicalDevices", missing);

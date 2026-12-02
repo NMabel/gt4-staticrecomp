@@ -201,7 +201,17 @@ struct Gpu::Impl {
     std::uint32_t passTimestamps = 0;  // B4: draw pass timestamp pairs written in this slot's recording
     std::vector<Image> doomed;  // released once this slot's submission is complete
     std::uint64_t serial = 0;   // IN-439: the number of the submission this slot carries (1, 2, ...)
+    std::uint64_t frameMark = 0;  // the VBlank mark (MarkFrame) when this slot was submitted
   };
+  // The presenter (the backend, and the VR pass in its command buffers) records commands that read CORE2 images (the display
+  // image, the scene depth and HUD targets) after CORE2's own submissions, on the same queue. With GPU recording on its own thread
+  // (GT4_CORE2_THREADED) the worker can submit the next frame's work, and complete it, before the presenter submitted this frame,
+  // so an image doomed there was destroyed while the presenter's command still used it (device lost toggling generated mips in
+  // the headset, Vulkan validation VUID-vkDestroyImage-image-01000, 2026-11-25). A doomed image now ages: it is retired only when
+  // a submission made two VBlank marks after the one that doomed it is complete; by then the presenter's commands of that frame,
+  // submitted before the next VBlank's work on the same queue, are complete too.
+  std::uint64_t frameMark = 0;
+  std::vector<std::pair<Image, std::uint64_t>> aging;  // doomed images whose submission completed, with that submission's mark
   // S4: up to kMaxSlots submissions in flight (GT4_CORE2_SLOTS, 2 to 24; IN-517: default 16 on a discrete GPU, 8 on an
   // integrated one, set at Init, since a race VBlank at 6x has 25-45 submissions and 8 kept the GS thread within a third of a
   // frame of the GPU, waiting for it on every heavy stretch). With two, the CPU could run only
@@ -471,6 +481,11 @@ struct Gpu::Impl {
   VkPipelineLayout decodeLayout = VK_NULL_HANDLE;
   VkShaderModule decodeModule = VK_NULL_HANDLE, patchGlmModule = VK_NULL_HANDLE;
   VkPipeline decodePipeline = VK_NULL_HANDLE, patchGlmPipeline = VK_NULL_HANDLE;
+  // GT4_CORE2_GEN_MIPS: one generated mip level from the level above it (core2_gen_mip.comp, one storage image).
+  VkDescriptorSetLayout genMipSetLayout = VK_NULL_HANDLE;
+  VkPipelineLayout genMipLayout = VK_NULL_HANDLE;
+  VkShaderModule genMipModule = VK_NULL_HANDLE;
+  VkPipeline genMipPipeline = VK_NULL_HANDLE;
 
   VkDescriptorPool transientPool = VK_NULL_HANDLE;
   std::uint32_t transientSetsUsed = 0;
@@ -2133,8 +2148,14 @@ struct Gpu::Impl {
         stats.computeInvocations += counts[2];
       }
     }
-    for (Image &image : s.doomed) retire(image);
+    for (Image &image : s.doomed) aging.emplace_back(image, s.frameMark);
     s.doomed.clear();
+    std::size_t kept = 0;
+    for (auto &[image, mark] : aging) {
+      if (s.frameMark >= mark + 2) retire(image);
+      else aging[kept++] = {image, mark};
+    }
+    aging.resize(kept);
     s.inFlight = false;
     return true;
   }
@@ -2201,11 +2222,15 @@ struct Gpu::Impl {
     VkSubmitInfo info{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     info.commandBufferCount = 1;
     info.pCommandBuffers = &cmd;
-    if (!check(gt4_hw_vkQueueSubmit(queue, 1, &info, fence), "vkQueueSubmit", error)) return false;
+    {
+      const std::lock_guard<std::mutex> queueLock(gpu::GraphicsQueueMutex());
+      if (!check(gt4_hw_vkQueueSubmit(queue, 1, &info, fence), "vkQueueSubmit", error)) return false;
+    }
     stats.submissions++;
     batchesSinceSubmit = 0;
     slots[slot].inFlight = true;
     slots[slot].serial = ++submitCount;
+    slots[slot].frameMark = frameMark;
     slots[slot].doomed.insert(slots[slot].doomed.end(), doomed.begin(), doomed.end());
     doomed.clear();
     lastSubmitted = slot;
@@ -2288,6 +2313,7 @@ Gpu::~Gpu() {
   for (VkPipeline pipeline : s.specAll) gt4_hwd_vkDestroyPipeline(s.device, pipeline, nullptr);
   for (Image &image : s.images) s.release(image);
   for (Image &image : s.doomed) s.release(image);
+  for (auto &entry : s.aging) s.release(entry.first);
   for (Image &image : s.recycled) s.release(image);
   for (Impl::SelfCopy &copy : s.selfCopies) s.release(copy.image);
   s.release(s.atlas);
@@ -2398,6 +2424,8 @@ Gpu::ShaderGuardState Gpu::ShaderGuard() const {
   return state;
 }
 std::uint32_t Gpu::Scale() const { return impl_->scale; }
+
+void Gpu::MarkFrame() { ++impl_->frameMark; }
 
 std::uint32_t Gpu::MaxNativeSide() const {
   return std::min<std::uint32_t>(2048u, impl_->limits.maxImageDimension2D / std::max<std::uint32_t>(impl_->scale, 1u));
@@ -2768,6 +2796,30 @@ bool Gpu::Init(const gpu::VulkanHandles &handles, std::uint32_t scale, float shi
     pipeline.stage.module = s.patchGlmModule;
     if (!check(gt4_hwd_vkCreateComputePipelines(s.device, s.pipelineCache, 1, &pipeline, nullptr, &s.patchGlmPipeline),
                "vkCreateComputePipelines", error)) return false;
+    {
+      VkDescriptorSetLayoutBinding genBinding{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+      VkDescriptorSetLayoutCreateInfo genSet{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+      genSet.bindingCount = 1;
+      genSet.pBindings = &genBinding;
+      if (!check(gt4_hwd_vkCreateDescriptorSetLayout(s.device, &genSet, nullptr, &s.genMipSetLayout), "vkCreateDescriptorSetLayout",
+                 error)) return false;
+      VkPushConstantRange genPush{VK_SHADER_STAGE_COMPUTE_BIT, 0, 8 * sizeof(std::uint32_t)};
+      VkPipelineLayoutCreateInfo genLayout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+      genLayout.setLayoutCount = 1;
+      genLayout.pSetLayouts = &s.genMipSetLayout;
+      genLayout.pushConstantRangeCount = 1;
+      genLayout.pPushConstantRanges = &genPush;
+      if (!check(gt4_hwd_vkCreatePipelineLayout(s.device, &genLayout, nullptr, &s.genMipLayout), "vkCreatePipelineLayout", error)) {
+        return false;
+      }
+      s.genMipModule = s.make_module(hwgs::shaders::core2_gen_mip_words, hwgs::shaders::core2_gen_mip_word_count, error);
+      if (!s.genMipModule) return false;
+      VkComputePipelineCreateInfo genPipeline = pipeline;
+      genPipeline.stage.module = s.genMipModule;
+      genPipeline.layout = s.genMipLayout;
+      if (!check(gt4_hwd_vkCreateComputePipelines(s.device, s.pipelineCache, 1, &genPipeline, nullptr, &s.genMipPipeline),
+                 "vkCreateComputePipelines", error)) return false;
+    }
     // IN-408: the target CLUT kernel shares the decode set (0 GLM, 1 tables, 2 inverse table, 3 target, 5 CLUT).
     s.clutTargetModule =
         s.make_module(hwgs::shaders::core2_clut_target_words, hwgs::shaders::core2_clut_target_word_count, error);
@@ -2826,6 +2878,40 @@ bool Gpu::Init(const gpu::VulkanHandles &handles, std::uint32_t scale, float shi
   return true;
 }
 
+bool Gpu::Rescale(std::uint32_t scale, float shift, std::string &error) {
+  Impl &s = *impl_;
+  scale = std::max<std::uint32_t>(scale, 1u);
+  if (!s.ready) {
+    error = "CORE2 rescale before Init";
+    return false;
+  }
+  // Nothing recorded or in flight may use the framebuffer or a self copy at the old scale.
+  if (!s.submit(true, error)) return false;
+  s.scale = scale;
+  s.shift = shift;
+  if (s.clearWholeSetting < 0) s.clearTopZero = s.integrated || scale > 1;  // IN-494, as Init
+  for (Impl::SelfCopy &copy : s.selfCopies) s.release(copy.image);
+  s.selfCopies.clear();
+  const std::uint32_t width = std::min<std::uint32_t>(s.limits.maxFramebufferWidth, 2048u * s.scale);
+  const std::uint32_t height = std::min<std::uint32_t>(s.limits.maxFramebufferHeight, 2048u * s.scale);
+  if (width != s.framebufferWidth || height != s.framebufferHeight) {
+    VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+    fb.renderPass = s.renderPass;
+    fb.width = width;
+    fb.height = height;
+    fb.layers = 1;
+    VkFramebuffer made = VK_NULL_HANDLE;
+    if (!check(gt4_hwd_vkCreateFramebuffer(s.device, &fb, nullptr, &made), "vkCreateFramebuffer", error)) return false;
+    gt4_hwd_vkDestroyFramebuffer(s.device, s.framebuffer, nullptr);
+    s.framebuffer = made;
+    s.framebufferWidth = width;
+    s.framebufferHeight = height;
+  }
+  std::fprintf(stderr, "[core2] rescaled: scale %u, shift %.3f, max native side %u\n", s.scale, static_cast<double>(s.shift),
+               MaxNativeSide());
+  return true;
+}
+
 ImageId Gpu::CreateImage(std::uint32_t nativeWidth, std::uint32_t nativeHeight, bool scaled, std::string &error) {
   Impl &s = *impl_;
   Image image;
@@ -2865,6 +2951,13 @@ bool Gpu::GrowImage(ImageId id, std::uint32_t nativeWidth, std::uint32_t nativeH
   s.doom(old);
   old = grown;
   return true;
+}
+
+void Gpu::ImageTable(std::vector<bool> &alive, std::vector<ImageId> &freeIds) const {
+  const Impl &s = *impl_;
+  alive.assign(s.images.size(), false);
+  for (std::size_t i = 0; i < s.images.size(); ++i) alive[i] = s.images[i].alive;
+  freeIds = s.freeIds;
 }
 
 void Gpu::DestroyImage(ImageId id) {
@@ -3036,7 +3129,7 @@ bool Gpu::Draw(const DrawBatch &batch, std::string &error) {
               static_cast<std::size_t>(vertexBytes));
   gpu::GpuPixelState state = batch.state;
   state.fields[gpu::gpufield::TexOriginX] = batch.mipInfo;  // IN-428: the mip parameters (0 without mips)
-  state.fields[gpu::gpufield::TexOriginY] = paletted ? static_cast<std::uint32_t>(batch.paletteRow) : 0u;
+  state.fields[gpu::gpufield::TexOriginY] = paletted ? static_cast<std::uint32_t>(batch.paletteRow) : batch.mipExtra;
   if (paletted) state.fields[gpu::gpufield::TexelKind] = 3u;  // HW_TEXEL_INDEXED
   if (batch.replacedWidth != 0) {  // IN-470: these fields mean nothing else for RGBA8 words (hw_pixel_uber.frag)
     state.fields[gpu::gpufield::TexelKind] = 0u;
@@ -3669,6 +3762,37 @@ bool Gpu::DecodeTexture(ImageId id, std::uint32_t bp, std::uint32_t bw, std::uin
   return true;
 }
 
+bool Gpu::GenerateMipLevel(ImageId id, std::uint32_t srcX, std::uint32_t srcY, std::uint32_t srcW, std::uint32_t srcH,
+                           std::uint32_t dstX, std::uint32_t dstY, std::uint32_t dstW, std::uint32_t dstH, std::string &error) {
+  Impl &s = *impl_;
+  const Image *image = s.image_of(id);
+  if (!image || dstX + dstW > image->width || dstY + dstH > image->height || srcX + srcW > image->width ||
+      srcY + srcH > image->height) {
+    error = "CORE2 generated mip level outside its image";
+    return false;
+  }
+  if (!s.begin_recording(error)) return false;
+  s.outside_pass();
+  s.touch("gen_mip", {image}, {image}, 0, 0);
+  VkDescriptorSet set = VK_NULL_HANDLE;
+  if (!s.allocate_set(s.genMipSetLayout, set, error)) return false;
+  VkDescriptorImageInfo texels{VK_NULL_HANDLE, image->view, VK_IMAGE_LAYOUT_GENERAL};
+  VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+  write.dstSet = set;
+  write.dstBinding = 0;
+  write.descriptorCount = 1;
+  write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+  write.pImageInfo = &texels;
+  gt4_hwd_vkUpdateDescriptorSets(s.device, 1, &write, 0, nullptr);
+  const std::uint32_t push[8] = {srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH};
+  gt4_hwd_vkCmdBindPipeline(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.genMipPipeline);
+  gt4_hwd_vkCmdBindDescriptorSets(s.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.genMipLayout, 0, 1, &set, 0, nullptr);
+  gt4_hwd_vkCmdPushConstants(s.cmd, s.genMipLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
+  gt4_hwd_vkCmdDispatch(s.cmd, (dstW + 7u) / 8u, (dstH + 7u) / 8u, 1);
+  s.after_op();
+  return true;
+}
+
 bool Gpu::ProfileStart(std::string &error) {
   Impl &s = *impl_;
   if (!s.timestamps) return true;  // no timestamps on this device
@@ -4289,6 +4413,11 @@ bool Gpu::Compose(const std::uint32_t words[28], ImageId sourceA, ImageId source
 
 std::uint64_t Gpu::DisplayImage() const {
   return reinterpret_cast<std::uint64_t>(impl_->display.image);
+}
+
+std::uint64_t Gpu::TargetImage(ImageId id) const {
+  if (id < 0 || static_cast<std::size_t>(id) >= impl_->images.size()) return 0;
+  return reinterpret_cast<std::uint64_t>(impl_->images[static_cast<std::size_t>(id)].image);
 }
 
 bool Gpu::Deinterlace(const gpu::GpuDrawer::DeinterlaceStep &step, std::string &error) {

@@ -41,6 +41,7 @@ struct DrawBatch {
     std::int32_t paletteRow = -1;
     // IN-428: the mip parameters of memoryTexture (0: level 0 only), packed as hw_pixel_uber.frag g_mip describes.
     std::uint32_t mipInfo = 0;
+    std::uint32_t mipExtra = 0;  // a generated chain: the view tangents (core2_tuning view_tan_*), in tex_origin_y
     bool forceLinear = false;  // IN-433: bilinear where the game asks for nearest (push word bit 31)
     std::uint32_t scanmsk = 0;  // IN-530: SCANMSK, 2 leaves out even native rows, 3 odd ones (push word bits 20-21)
     // IN-442: an untextured sprite batch with no blend, fog or DATE: drawn by core2_fill.comp when its sprites turn out
@@ -144,6 +145,10 @@ public:
 
     // `scale` is the internal scale s; `shift` the 06.3 half-pixel shift factor of the vertex stage.
     bool Init(const gpu::VulkanHandles &handles, std::uint32_t scale, float shift, std::string &error);
+    // PC VR live render resolution: a new internal scale while the game runs. Waits for every submission, then sizes what follows
+    // the scale (the attachment-less framebuffer) for it. Images keep the scale they were made at (Renderer::Rescale makes its
+    // targets again); the self-copy images are dropped. Not before Init.
+    bool Rescale(std::uint32_t scale, float shift, std::string &error);
     bool Ready() const;
     // IN-507: compiles what the shader cache (GT4_HW_SHADER_CACHE) lacks. Returns at once when it is ready for these shaders,
     // this card and this driver, without calling `progress`; otherwise `progress` gets (done, total), starting at 0. False
@@ -161,6 +166,9 @@ public:
     // are smaller there.
     bool Integrated() const;
     std::uint32_t Scale() const;
+    // Once per VBlank, in order with the other calls: doomed images are kept until a submission two marks later is complete
+    // (the presenter's commands that may read them are then complete too).
+    void MarkFrame();
     std::uint32_t MaxNativeSide() const;  // the largest native side an image can have at this scale
 
     // Images of `nativeWidth` x `nativeHeight` GS pixels (the image is that size times s; `scaled` false: 1x).
@@ -169,6 +177,9 @@ public:
     // Grows an image (1.4): a new image of the new size gets the old content copied across at scale.
     bool GrowImage(ImageId id, std::uint32_t nativeWidth, std::uint32_t nativeHeight, std::string &error);
     void DestroyImage(ImageId id);  // released once the GPU is done with it
+    // The image table's bookkeeping: which ids hold an image, and the freed ids in the order CreateImage reuses them (last
+    // first). GpuQueue takes it when the GPU thread starts in mid-game.
+    void ImageTable(std::vector<bool> &alive, std::vector<ImageId> &freeIds) const;
     void ImageSize(ImageId id, std::uint32_t &nativeWidth, std::uint32_t &nativeHeight) const;
     // Copies a native rectangle of one image into another at the same position, at scale (2.4a, same format class).
     bool CopyImage(ImageId from, ImageId to, std::int32_t x0, std::int32_t y0, std::int32_t x1, std::int32_t y1,
@@ -198,6 +209,10 @@ public:
     // IN-422: the next DecodeTexture or DecodeTextureGpuClut reads GS memory pages [firstPage, firstPage + pageCount)
     // (modulo 512) from `memory` (the CPU copy, current for them) instead of the GLM. Cleared by that decode.
     void SetDecodeWindow(const std::uint8_t *memory, std::uint32_t firstPage, std::uint32_t pageCount);
+    // GT4_CORE2_GEN_MIPS: writes the level at (dstX, dstY, dstW x dstH) of an RGBA8 texture image as the 2 x 2 average of the
+    // level at (srcX, srcY, srcW x srcH) (core2_gen_mip.comp).
+    bool GenerateMipLevel(ImageId id, std::uint32_t srcX, std::uint32_t srcY, std::uint32_t srcW, std::uint32_t srcH, std::uint32_t dstX,
+                          std::uint32_t dstY, std::uint32_t dstW, std::uint32_t dstH, std::string &error);
     // S3: GPU cost map of the commands recorded between ProfileStart and ProfileReport (each isolated and timed).
     bool ProfileStart(std::string &error);
     bool ProfileReport(std::string &error);
@@ -255,6 +270,8 @@ public:
     bool Compose(const std::uint32_t words[28], ImageId sourceA, ImageId sourceB, std::uint32_t outWidth,
                  std::uint32_t outHeight, std::string &error);
     std::uint64_t DisplayImage() const;  // VkImage
+    // PC VR (depth stereo): the VkImage of a target image (layout GENERAL, R32_UINT words at the scale), 0 for none.
+    std::uint64_t TargetImage(ImageId id) const;
     // 13.4 at scale (IN-405): deinterlaces the top-left step.width x step.height pixels of the display image in
     // place with the old core's kernel and step (hw_deinterlace_scaled.comp: the display image is first copied into
     // history entry `current`). The history images (four merge images, the woven image, the last adaptive output)

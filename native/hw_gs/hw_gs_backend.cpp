@@ -9,6 +9,7 @@
 #pragma clang diagnostic ignored "-Wmissing-field-initializers"
 
 #include "../pacing.hpp"
+#include "../perf_hud_toggle.hpp"
 #include "hw_gs_present_rect.hpp"
 #include "hw_present_latency.hpp"
 #include "hw_present_spacing.hpp"
@@ -18,6 +19,12 @@
 #include "writeback/hw_gs_vulkan_device_table.hpp"
 #include "writeback/hw_gs_present_scheduler.hpp"
 #include "writeback/hw_gs_writeback.hpp"
+#ifdef GT4_VR_OPENXR
+#include "../gpu_memory_log.hpp"
+#include "../vr/vr_openxr.hpp"
+#include "../vr/vr_resolution_change.hpp"
+#include "../vr/vr_settings.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -88,12 +95,28 @@ constexpr FormatRequirement required_formats[] = {
     {VK_FORMAT_R32_SFLOAT, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT, "R32_SFLOAT colour attachment"},
 };
 
+// 06.3 `normal` half-pixel mode: m = s + 0.2 (s even), s + 0.3 (s odd with bit 1 clear), s + 0.1 (otherwise).
+float scale_offset_normal(std::uint32_t scale) {
+  if (scale % 2u == 0u) return static_cast<float>(scale) + 0.2f;
+  if ((scale & 2u) == 0u) return static_cast<float>(scale) + 0.3f;
+  return static_cast<float>(scale) + 0.1f;
+}
+
+// The 06.3 vertex shift factor of a scale in the half-pixel mode (native: s, normal: m, off: 1).
+float half_pixel_shift(HalfPixel mode, std::uint32_t scale) {
+  if (mode == HalfPixel::off) return 1.0f;
+  if (mode == HalfPixel::normal) return scale_offset_normal(scale);
+  return static_cast<float>(scale);
+}
+
 } // namespace
 
 struct Backend::Impl {
   Options options;
   DeviceReport report;
   Stats stats;
+  std::uint32_t scale_ceiling = 1;   // the device's largest render multiplier (M12)
+  std::uint32_t launcher_scale = 1;  // GT4_HW_SCALE as the launcher sent it (within the ceiling)
 
   StreamEventHandler stream_handler = nullptr;
   void *stream_context = nullptr;
@@ -176,6 +199,16 @@ struct Backend::Impl {
   // without waiting (timeout 0) every half millisecond instead of blocking: a present is never held up for more than one
   // such call.
   std::mutex swapchain_mutex;
+  // PC VR: OpenXR uses the presentation queue too (xrEndFrame, image release) when the queue family has only two queues, so every
+  // submit and present on it holds this (vr_openxr.hpp). Lock order: the graphics queue mutex, this, then vr_queue_mutex, then swapchain_mutex.
+  std::mutex present_queue_mutex;
+  // PC VR with a third queue in the family (2026-11-27): OpenXR and the VR thread get it alone, under this lock. Before, they shared
+  // the presentation queue: xrEndFrame holds its queue's lock for as long as SteamVR's compositor takes (10-17 ms once a minute
+  // in normal sessions, seconds at 5x), and the window's present on the GS thread waited behind it; the game missed frames, the
+  // frame skip left frames out, and the headset showed repeats (vr_pose_pairing.hpp).
+  VkQueue vr_queue = VK_NULL_HANDLE;
+  std::mutex vr_queue_mutex;
+
   static constexpr std::int64_t kShownPollUs = 500;
 
   VkResult acquire_image(std::uint64_t timeout_ns, VkSemaphore semaphore, std::uint32_t &index) {
@@ -269,6 +302,16 @@ struct Backend::Impl {
     return text != nullptr && std::strcmp(text, "1") == 0;
   }();
   std::unique_ptr<gt4::hw::hud::Layer> hud_layer;
+  std::string hud_device_name;  // for a HUD created later (F3)
+  // PC VR: the F3 HUD in the headset too (a panel of its own there, vr_openxr.hpp set_telemetry_panel).
+  void attach_hud_to_headset() {
+#ifdef GT4_VR_OPENXR
+    if (!hud_layer || !gt4::vr::active()) return;
+    hud_layer->set_panel_sink([](const std::uint32_t *pixels, std::uint32_t width, std::uint32_t height) {
+      gt4::vr::set_telemetry_panel(pixels, width, height);
+    }, gt4::vr::kTelemetryFontPixels);
+#endif
+  }
 
   // vkQueuePresentKHR with the log's id and times.
   VkResult queue_present(VkQueue on, VkPresentInfoKHR &present) {
@@ -343,6 +386,11 @@ struct Backend::Impl {
   bool frameOnGpu = false;  // IN-364: `frame` is the renderer's display image (no pixels on the CPU)
   bool shownOnGpu = false;
   VkImage gpuImage = VK_NULL_HANDLE;
+  VkImage sceneDepthImage = VK_NULL_HANDLE;  // PC VR: the shown scene's depth (GpuFrame::sceneDepthImage)
+  std::uint32_t sceneDepthWidth = 0, sceneDepthHeight = 0;
+#ifdef GT4_VR_OPENXR
+  gt4::vr::NearLayers nearLayers;  // PC VR dual stereo: the near-layer passes' snapshots of the shown frame
+#endif
   std::uint64_t guestFrames = 0;
   double uploadUs = 0;
   double presentUs = 0;
@@ -365,6 +413,9 @@ struct Backend::Impl {
 
   void shutdown() {
     pacer_close();
+#ifdef GT4_VR_OPENXR
+    gt4::vr::stop();  // the session and its images go before the device
+#endif
     if (device) vkDeviceWaitIdle(device);
     frametime_close();
     hud_layer.reset();
@@ -421,6 +472,12 @@ struct Backend::Impl {
   // Creates the staging buffer and the RGBA8 image for a width x height frame (no-op when they fit).
   bool ensure_upload(std::uint32_t width, std::uint32_t height) {
     if (upload.image && upload.width == width && upload.height == height) return true;
+    if (upload.image) {
+      // The previous frames' commands may still copy from the old image (a size change: the PC VR cockpit view starting, a window
+      // resize). Only this slot's fence was waited for, so the queue finishes first (rare). Vulkan validation, 2026-11-25.
+      const std::lock_guard<std::mutex> queue_lock(hwgs::gpu::GraphicsQueueMutex());
+      vkQueueWaitIdle(queue);
+    }
     destroy_upload();
     upload.width = width;
     upload.height = height;
@@ -506,8 +563,9 @@ struct Backend::Impl {
       image.arrayLayers = 1;
       image.samples = VK_SAMPLE_COUNT_1_BIT;
       image.tiling = VK_IMAGE_TILING_OPTIMAL;
-      image.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                    (hud_wanted ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VkImageUsageFlags{0});
+      // Always drawable: F3 can turn the performance HUD on in mid-game (perf_hud_toggle.hpp), and it draws into these
+      // pictures; a picture made without COLOR_ATTACHMENT is undefined to draw into (Vulkan validation, 2026-11-25).
+      image.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
       image.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
       image.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
       if (gt4_hwd_vkCreateImage(device, &image, nullptr, &pictures[i]) != VK_SUCCESS) return false;
@@ -549,8 +607,13 @@ struct Backend::Impl {
     info.pApplicationInfo = &app;
     info.enabledExtensionCount = surface_capabilities2 ? 3u : 2u;
     info.ppEnabledExtensionNames = extensions;
-    const VkResult result = vkCreateInstance(&info, nullptr, &instance);
-    if (result != VK_SUCCESS) {
+#ifdef GT4_VR_OPENXR
+    // PC VR (docs/VR.md): OpenXR creates the instance with what the runtime needs; when it cannot, the game goes on flat.
+    if (gt4::vr::settings().enabled && gt4::vr::create_vulkan_instance(info, instance)) {
+      std::fprintf(stderr, "[hw] Vulkan instance created through OpenXR\n");
+    } else
+#endif
+    if (const VkResult result = vkCreateInstance(&info, nullptr, &instance); result != VK_SUCCESS) {
       error = std::string("vkCreateInstance failed: ") + vk_result_text(result);
       return false;
     }
@@ -671,6 +734,17 @@ struct Backend::Impl {
       return false;
     }
     physical = best;
+#ifdef GT4_VR_OPENXR
+    // The headset's GPU, when it has what the renderer needs (it is the one the runtime composes on).
+    if (gt4::vr::instance_ready()) {
+      const VkPhysicalDevice headset = gt4::vr::headset_physical_device(instance);
+      std::vector<std::string> headset_missing;
+      DeviceReport headset_found;
+      if (headset != VK_NULL_HANDLE) inspect_device(headset, headset_missing, headset_found);
+      if (headset != VK_NULL_HANDLE && headset_missing.empty()) physical = headset;
+      else std::fprintf(stderr, "[vr] the headset's GPU lacks what CoreGS 2.0 needs; using the chosen card\n");
+    }
+#endif
     // Re-inspect the chosen device so queue_family and the report describe it.
     std::vector<std::string> missing;
     inspect_device(physical, missing, report);
@@ -678,17 +752,29 @@ struct Backend::Impl {
   }
 
   bool create_device(std::string &error) {
-    const float priorities[2] = {1.0f, 1.0f};
+    const float priorities[3] = {1.0f, 1.0f, 1.0f};
     std::uint32_t family_count = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &family_count, nullptr);
     std::vector<VkQueueFamilyProperties> families(family_count);
     vkGetPhysicalDeviceQueueFamilyProperties(physical, &family_count, families.data());
     const char *present_queue_switch = std::getenv("GT4_HW_PRESENT_QUEUE");
-    const bool own_present_queue = families[queue_family].queueCount >= 2 &&
-                                   !(present_queue_switch != nullptr && std::strcmp(present_queue_switch, "0") == 0);
+    bool own_present_queue = families[queue_family].queueCount >= 2 &&
+                             !(present_queue_switch != nullptr && std::strcmp(present_queue_switch, "0") == 0);
+    bool vr_own_queue = false;
+#ifdef GT4_VR_OPENXR
+    // VR needs the presentation queue (second); with a third queue in the family OpenXR gets that one alone, so the headset's
+    // compositor never holds up the window's present (vr_queue). GT4_VR_OWN_QUEUE=0 shares the presentation queue as before.
+    if (gt4::vr::instance_ready() && families[queue_family].queueCount >= 2) own_present_queue = true;
+    const bool vr_device = gt4::vr::instance_ready() && own_present_queue;
+    if (gt4::vr::instance_ready() && !own_present_queue)
+      std::fprintf(stderr, "[vr] the graphics queue family has one queue; VR needs two, the game goes on flat\n");
+    const char *vr_queue_switch = std::getenv("GT4_VR_OWN_QUEUE");
+    vr_own_queue = vr_device && families[queue_family].queueCount >= 3 &&
+                   !(vr_queue_switch != nullptr && std::strcmp(vr_queue_switch, "0") == 0);
+#endif
     VkDeviceQueueCreateInfo queue_info{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     queue_info.queueFamilyIndex = queue_family;
-    queue_info.queueCount = own_present_queue ? 2u : 1u;
+    queue_info.queueCount = vr_own_queue ? 3u : own_present_queue ? 2u : 1u;
     queue_info.pQueuePriorities = priorities;
 
     VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
@@ -761,7 +847,12 @@ struct Backend::Impl {
     info.pQueueCreateInfos = &queue_info;
     info.enabledExtensionCount = static_cast<std::uint32_t>(extensions.size());
     info.ppEnabledExtensionNames = extensions.data();
-    const VkResult result = vkCreateDevice(physical, &info, nullptr, &device);
+    VkResult result = VK_ERROR_INITIALIZATION_FAILED;
+#ifdef GT4_VR_OPENXR
+    if (vr_device && gt4::vr::create_vulkan_device(physical, info, device)) result = VK_SUCCESS;
+    else
+#endif
+    result = vkCreateDevice(physical, &info, nullptr, &device);
     if (result != VK_SUCCESS) {
       error = std::string("vkCreateDevice failed: ") + vk_result_text(result);
       return false;
@@ -773,6 +864,18 @@ struct Backend::Impl {
     vkGetDeviceQueue(device, queue_family, 0, &queue);
     if (own_present_queue) vkGetDeviceQueue(device, queue_family, 1, &present_queue);
     std::fprintf(stderr, "[hw] presentation queue: %s\n", own_present_queue ? "its own (IN-516)" : "the rendering queue");
+#ifdef GT4_VR_OPENXR
+    if (vr_own_queue) {
+      vkGetDeviceQueue(device, queue_family, 2, &vr_queue);
+      std::fprintf(stderr, "[vr] OpenXR queue: its own (the window's present never waits for the headset's compositor)\n");
+      gt4::vr::start(instance, physical, device, queue_family, 2, vr_queue, vr_queue_mutex, queue,
+                     &hwgs::gpu::GraphicsQueueMutex());  // CORE2's GPU thread submits on `queue` too
+    } else if (vr_device) {
+      std::fprintf(stderr, "[vr] OpenXR queue: the presentation queue, shared with the window\n");
+      gt4::vr::start(instance, physical, device, queue_family, 1, present_queue, present_queue_mutex, queue,
+                     &hwgs::gpu::GraphicsQueueMutex());
+    }
+#endif
 
     VkCommandPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
     pool_info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -943,18 +1046,205 @@ struct Backend::Impl {
       error = "could not create the presentation pictures";
       return false;
     }
+    hud_device_name = report.device_name;
     if (hud_wanted && !hud_layer) {
       const char *scale = std::getenv("GT4_HW_SCALE");
       hud_layer = std::make_unique<gt4::hw::hud::Layer>(physical, device, frame_slots, window, report.device_name, scale != nullptr ? scale : "");
+      attach_hud_to_headset();
+      gt4::perf_hud::visible = true;
     }
     resize_pending = false;
     return true;
   }
 
+#ifdef GT4_VR_OPENXR
+  // PC VR live render resolution: the multiplier SteamVR's resolution setting asks for, applied on the GS thread before a frame is
+  // composed, with the game's drawing paused (the rules and why: vr/vr_resolution_change.hpp).
+  std::uint32_t vr_wanted_scale = 0;
+  std::chrono::steady_clock::time_point vr_wanted_since{};
+  // A raise being watched (undone when SteamVR cannot keep up with it): the multiplier before it, when the game resumed, and the
+  // headset's stalls then. The multiplier found too heavy (0: none) and SteamVR's size count it was found at.
+  std::uint32_t vr_raised_from = 0;
+  std::chrono::steady_clock::time_point vr_resumed_at{};
+  std::uint64_t vr_stalls_at_resume = 0;
+  std::uint32_t vr_too_heavy = 0;
+  std::uint64_t vr_too_heavy_version = 0;
+
+  static std::uint64_t ms_between(std::chrono::steady_clock::time_point from, std::chrono::steady_clock::time_point to) {
+    return static_cast<std::uint64_t>(std::max<long long>(
+        0, std::chrono::duration_cast<std::chrono::milliseconds>(to - from).count()));
+  }
+
+  void follow_vr_render_scale() {
+    namespace resolution = gt4::vr::resolution;
+    if (!renderer || !gt4::vr::active()) return;
+    const std::uint32_t now = renderer->Scale();
+    const auto clock = std::chrono::steady_clock::now();
+    if (vr_raised_from != 0) {
+      const std::uint64_t since = ms_between(vr_resumed_at, clock);
+      const std::uint64_t stalls = gt4::vr::stalled_headset_frames() - vr_stalls_at_resume;
+      if (resolution::undo_raise(since, stalls)) {
+        const std::uint32_t back = vr_raised_from;
+        vr_raised_from = 0;
+        vr_too_heavy = now;
+        vr_too_heavy_version = gt4::vr::asked_size_version();
+        std::fprintf(stderr, "[vr] resolution: SteamVR could not keep up with %ux (%llu frames held %.0f ms or more in %.1f s): back to %ux; "
+                             "%ux is not tried again until SteamVR's resolution changes\n",
+                     now, static_cast<unsigned long long>(stalls), resolution::kStallMs, static_cast<double>(since) / 1000.0, back, now);
+        change_vr_render_scale(now, back, false);
+        return;
+      }
+      if (since > resolution::kWatchMs) vr_raised_from = 0;
+    }
+    if (vr_too_heavy != 0 && gt4::vr::asked_size_version() != vr_too_heavy_version) {
+      vr_too_heavy = 0;  // SteamVR's resolution changed: every multiplier may be tried again
+      gt4::vr::note_resolution_change(false, 0);
+    }
+    const std::uint32_t wanted =
+        resolution::within_what_kept_up(gt4::vr::wanted_render_multiplier(launcher_scale, scale_ceiling), vr_too_heavy);
+    if (wanted == 0 || wanted == now) {
+      vr_wanted_scale = 0;
+      return;
+    }
+    if (wanted != vr_wanted_scale) {
+      vr_wanted_scale = wanted;
+      vr_wanted_since = clock;
+      return;
+    }
+    if (!resolution::ready_to_change(ms_between(vr_wanted_since, clock), gt4::vr::asked_size_age_ms())) return;
+    vr_wanted_scale = 0;
+    change_vr_render_scale(now, wanted, wanted > now);
+  }
+
+  // The rendering and presentation queues idle: everything that reads the renderer's images (its own work, the window's copy, the
+  // headset's copy of each picture) is on them. Not the headset's own queue: the VR thread never reads the renderer's images, and
+  // SteamVR holds that queue inside xrEndFrame for as long as its compositor takes (up to 4.9 s with the GPU overloaded at 5x,
+  // which the rescale used to wait for).
+  void render_queues_wait_idle() {
+    {
+      // The GS work, the window's present without its own queue and the headset's copy, and CORE2's GPU thread (its lock).
+      const std::lock_guard<std::mutex> graphics(hwgs::gpu::GraphicsQueueMutex());
+      vkQueueWaitIdle(queue);
+    }
+    if (present_queue && present_queue != queue) {
+      const std::lock_guard<std::mutex> present(present_queue_mutex);
+      vkQueueWaitIdle(present_queue);
+    }
+  }
+
+  // `from` -> `to`, with the game's drawing paused until every number is right (vr_resolution_change.hpp). `watch`: a raise, watched
+  // after the game resumes.
+  void change_vr_render_scale(std::uint32_t from, std::uint32_t to, bool watch) {
+    namespace resolution = gt4::vr::resolution;
+    using clock = std::chrono::steady_clock;
+    const auto start = clock::now();
+    std::uint64_t version = gt4::vr::asked_size_version();
+    // The picture each multiplier multiplies (640 x 448 for the race), from the last frame drawn at `from`.
+    std::uint32_t native_width = frame.valid && from != 0 ? frame.width / from : 0u;
+    std::uint32_t native_height = frame.valid && from != 0 ? frame.height / from : 0u;
+    if (native_width == 0 || native_height == 0) {
+      native_width = 640u;
+      native_height = 448u;
+    }
+    std::fprintf(stderr, "[vr] resolution change %ux -> %ux: the game pauses\n", from, to);
+    gt4::vr::note_resolution_change(true, vr_too_heavy);
+    // 1. Pause: the headset shows the last picture and takes no new one; the game's GPU work finishes.
+    gt4::vr::pause_rendering(true);
+    pacer_drain();
+    render_queues_wait_idle();
+    const auto idle = clock::now();
+    // 2. The headset steady again: with nothing of the game's on the GPU, SteamVR's compositor gets the GPU back.
+    bool steady = !gt4::vr::session_running();
+    while (!steady && ms_between(idle, clock::now()) < resolution::kSettleMs) {
+      steady = gt4::vr::steady_headset_frames() >= resolution::kSteadyFrames;
+      if (!steady) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    const auto settled = clock::now();
+    // 3. SteamVR's numbers read again, the rescale, the headset's swapchains for the new sizes; 4. the checks. Again (at most three
+    // rounds) when SteamVR's numbers changed meanwhile or the card's memory is over its budget.
+    gt4::vr::requery_asked_size(300);
+    std::uint32_t target = to;
+    std::string failure;
+    double rescale_ms = 0.0;
+    resolution::Check check;
+    for (int round = 0; round < 3; ++round) {
+      if (renderer->Scale() != target) {
+        const auto rescale_start = clock::now();
+        std::string error;
+        if (!renderer->Rescale(target, half_pixel_shift(options.half_pixel, target), error)) {
+          std::fprintf(stderr, "[hw] render scale %ux -> %ux failed: %s\n", renderer->Scale(), target, error.c_str());
+          failure = "the rescale failed: " + error;
+          break;
+        }
+        rescale_ms += std::chrono::duration<double, std::milli>(clock::now() - rescale_start).count();
+      }
+      const std::uint32_t scale = renderer->Scale();
+      const bool prepared = gt4::vr::prepare_swapchains(native_width * scale, native_height * scale);
+      const gt4::vr::ResolutionState headset = gt4::vr::resolution_state(launcher_scale, scale_ceiling);
+      check = resolution::Check{};
+      check.renderer_scale = scale;
+      check.wanted = resolution::within_what_kept_up(headset.wanted, vr_too_heavy);
+      check.native_width = native_width;
+      check.native_height = native_height;
+      check.asked_width = headset.asked_width;
+      check.asked_height = headset.asked_height;
+      check.asked_version_before = version;
+      check.asked_version_after = gt4::vr::asked_size_version();
+      check.eyes_width = headset.eyes_width;
+      check.eyes_height = headset.eyes_height;
+      check.hud_panel = headset.hud_panel;
+      check.hud_width = headset.hud_width;
+      check.hud_height = headset.hud_height;
+      gt4::gpu_memory_log::card_memory_mb(check.card_used_mb, check.card_budget_mb);
+      failure = resolution::failed_check(check);
+      if (!prepared && failure.empty()) failure = "a headset swapchain could not be made";
+      if (failure.empty()) break;
+      std::fprintf(stderr, "[vr] resolution change: check failed (%s)\n", failure.c_str());
+      if (resolution::over_memory(check) && scale > 1) {
+        target = scale - 1;  // a step down rather than spilling into system memory
+      } else if (check.asked_version_after != version || (check.wanted != 0 && check.wanted != scale)) {
+        version = check.asked_version_after;  // SteamVR's numbers moved on: their multiplier
+        target = check.wanted != 0 ? check.wanted : scale;
+      } else {
+        break;  // nothing a rescale can mend: the game resumes, and the log says what is wrong
+      }
+    }
+    const std::uint32_t scale = renderer->Scale();
+    _putenv_s("GT4_HW_SCALE", std::to_string(scale).c_str());
+    if (hud_layer) hud_layer->set_scale(std::to_string(scale));
+    gt4::vr::pause_rendering(false);
+    gt4::vr::note_resolution_change(false, vr_too_heavy);
+    const auto resumed = clock::now();
+    std::fprintf(stderr,
+                 "[vr] resolution change %ux -> %ux: SteamVR %ux%u per eye, game %ux%u, eyes swapchain %ux%u; paused %.0f ms (GPU work "
+                 "done in %.0f, headset %s in %.0f more, rescale %.0f); card memory %.0f of %.0f MB; %s\n",
+                 from, scale, check.asked_width, check.asked_height, native_width * scale, native_height * scale, check.eyes_width,
+                 check.eyes_height, std::chrono::duration<double, std::milli>(resumed - start).count(),
+                 std::chrono::duration<double, std::milli>(idle - start).count(), steady ? "steady" : "NOT steady",
+                 std::chrono::duration<double, std::milli>(settled - idle).count(), rescale_ms, check.card_used_mb,
+                 check.card_budget_mb, failure.empty() ? "every check passed, the game resumes" : ("resumed with: " + failure).c_str());
+    if (watch && scale > from) {
+      vr_raised_from = from;
+      vr_resumed_at = resumed;
+      vr_stalls_at_resume = gt4::vr::stalled_headset_frames();
+    }
+  }
+#endif
+
   // Waits for the old swapchain's presents, destroys it, creates the new one (chapter 13.6).
+  // vkDeviceWaitIdle uses every queue of the device: it must not run while another thread submits (CORE2's GPU thread, the VR
+  // frame loop). Vulkan validation caught it at a window resize with the GPU thread on (2026-11-25).
+  void device_wait_idle_locked() {
+    const std::lock_guard<std::mutex> graphics(hwgs::gpu::GraphicsQueueMutex());
+    const std::lock_guard<std::mutex> present(present_queue_mutex);
+    std::unique_lock<std::mutex> vr;  // VR's own queue (the VR thread may be inside xrEndFrame)
+    if (vr_queue != VK_NULL_HANDLE) vr = std::unique_lock<std::mutex>(vr_queue_mutex);
+    vkDeviceWaitIdle(device);
+  }
+
   bool recreate_swapchain(std::string &error) {
     pacer_drain();
-    vkDeviceWaitIdle(device);
+    device_wait_idle_locked();
     destroy_swapchain();
     stats.swapchain_recreations++;
     return create_swapchain(error);
@@ -1038,7 +1328,23 @@ struct Backend::Impl {
       // the widened race squeezed into the 16:9 pillarbox).
       const std::uint64_t aspect = display_aspect.load(std::memory_order_relaxed);
       const bool fill = display_aspect_fill(aspect);
+#ifdef GT4_VR_OPENXR
+      // PC VR cockpit: the picture is drawn for the headset's view (nearly square), so the window shows it at that shape,
+      // not stretched over the monitor's.
+      const float head_ratio = gt4::vr::shown_picture_ratio();
+      PresentRect rect = head_ratio > 0.0f ? present_rect_for(extent.width, extent.height, true, head_ratio)
+                                            : present_rect_for(extent.width, extent.height, fill, display_aspect_ratio(aspect));
+      // F2 GRAPHICS > Game window: Fill the width. The picture covers the whole window and its top and bottom are cut (the
+      // share of the picture's height the window's shape leaves, centred), a closer look instead of bars at the sides.
+      float keep_height = 1.0f;
+      const float window_ratio = extent.height != 0 ? static_cast<float>(extent.width) / static_cast<float>(extent.height) : 0.0f;
+      if (head_ratio > 0.0f && gt4::vr::window_fills_width() && window_ratio > head_ratio) {
+        keep_height = head_ratio / window_ratio;
+        rect = PresentRect{0, 0, extent.width, extent.height};
+      }
+#else
       const PresentRect rect = present_rect_for(extent.width, extent.height, fill, display_aspect_ratio(aspect));
+#endif
       stats.present_fill = fill ? 1u : 0u;
       stats.present_fill_millionths = static_cast<std::uint32_t>(aspect >> 32);
       const std::uint32_t dw = rect.width, dh = rect.height;
@@ -1075,14 +1381,30 @@ struct Backend::Impl {
       VkImageBlit blit{};
       blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
       blit.srcOffsets[1] = {static_cast<std::int32_t>(lw), static_cast<std::int32_t>(lh), 1};
+#ifdef GT4_VR_OPENXR
+      if (keep_height < 1.0f) {
+        const std::int32_t cut = static_cast<std::int32_t>(static_cast<float>(lh) * (1.0f - keep_height) * 0.5f);
+        blit.srcOffsets[0].y = cut;
+        blit.srcOffsets[1].y = static_cast<std::int32_t>(lh) - cut;
+      }
+#endif
       blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
       blit.dstOffsets[0] = {left, top, 0};
       blit.dstOffsets[1] = {left + static_cast<std::int32_t>(dw), top + static_cast<std::int32_t>(dh), 1};
       gt4_hwd_vkCmdBlitImage(cmd, upload.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, draw_images[index],
                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
-      if (hud_layer) {
+      // F3 shows the HUD (created on its first show) and hides it again (perf_hud_toggle.hpp).
+      if (gt4::perf_hud::visible && !hud_layer) {
+        const char *scale = std::getenv("GT4_HW_SCALE");
+        hud_layer = std::make_unique<gt4::hw::hud::Layer>(physical, device, frame_slots, window, hud_device_name, scale != nullptr ? scale : "");
+        attach_hud_to_headset();
+      }
+      if (hud_layer && gt4::perf_hud::visible) {
         hud_layer->record(cmd, static_cast<std::uint32_t>(submissions % frame_slots), draw_images[index], swapchain_format, extent);
       }
+#ifdef GT4_VR_OPENXR
+      gt4::vr::record_menu_in_window(cmd, draw_images[index], swapchain_format == VK_FORMAT_B8G8R8A8_UNORM, extent.width, extent.height);
+#endif
     });
   }
 
@@ -1203,7 +1525,10 @@ struct Backend::Impl {
     draw.pCommandBuffers = &cmd;
     draw.signalSemaphoreCount = 1;
     draw.pSignalSemaphores = &picture_ready[slot];
-    vkQueueSubmit(queue, 1, &draw, draw_fences[slot]);
+    {
+      const std::lock_guard<std::mutex> queue_lock(hwgs::gpu::GraphicsQueueMutex());
+      vkQueueSubmit(queue, 1, &draw, draw_fences[slot]);
+    }
 
     // The second queue: waits for the swapchain image, copies the picture, presents.
     record_show(slot, index);
@@ -1218,6 +1543,7 @@ struct Backend::Impl {
     submit.pCommandBuffers = &show;
     submit.signalSemaphoreCount = 1;
     submit.pSignalSemaphores = &render_finished[index];
+    std::unique_lock<std::mutex> present_queue_lock(present_queue_mutex);
     vkQueueSubmit(present_queue, 1, &submit, fences[slot]);
     ++submissions;
     if (submissions % 600 == 0 && presents_dropped != presents_dropped_reported) {
@@ -1232,6 +1558,7 @@ struct Backend::Impl {
     present.pSwapchains = &swapchain;
     present.pImageIndices = &index;
     const VkResult result = queue_present(present_queue, present);
+    present_queue_lock.unlock();
     note_present_result(result, Rebuild::present_out_of_date);
     if (frame == nullptr) stats.black_presents++;  // presented without a composed image (chapter 12.4)
   }
@@ -1306,6 +1633,7 @@ struct Backend::Impl {
       release.waitSemaphoreCount = 1;
       release.pWaitSemaphores = &picture_ready[slot];
       release.pWaitDstStageMask = &stage;
+      const std::lock_guard<std::mutex> present_queue_lock(present_queue_mutex);
       vkQueueSubmit(present_queue, 1, &release, fences[slot]);
       return;
     }
@@ -1320,6 +1648,7 @@ struct Backend::Impl {
     submit.pCommandBuffers = &show_commands[slot];
     submit.signalSemaphoreCount = 1;
     submit.pSignalSemaphores = &render_finished[index];
+    std::unique_lock<std::mutex> present_queue_lock(present_queue_mutex);
     vkQueueSubmit(present_queue, 1, &submit, fences[slot]);
     VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     present.waitSemaphoreCount = 1;
@@ -1369,7 +1698,10 @@ struct Backend::Impl {
     draw.pCommandBuffers = &cmd;
     draw.signalSemaphoreCount = 1;
     draw.pSignalSemaphores = &picture_ready[slot];
-    vkQueueSubmit(queue, 1, &draw, draw_fences[slot]);
+    {
+      const std::lock_guard<std::mutex> queue_lock(hwgs::gpu::GraphicsQueueMutex());
+      vkQueueSubmit(queue, 1, &draw, draw_fences[slot]);
+    }
     ++submissions;
     {
       const std::lock_guard<std::mutex> lock(pacer_mutex);
@@ -1455,7 +1787,10 @@ struct Backend::Impl {
     submit.pCommandBuffers = &cmd;
     submit.signalSemaphoreCount = 1;
     submit.pSignalSemaphores = &render_finished[index];
-    vkQueueSubmit(queue, 1, &submit, fences[slot]);
+    {
+      const std::lock_guard<std::mutex> queue_lock(hwgs::gpu::GraphicsQueueMutex());
+      vkQueueSubmit(queue, 1, &submit, fences[slot]);
+    }
     ++submissions;
 
     VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -1469,13 +1804,6 @@ struct Backend::Impl {
     if (frame == nullptr) stats.black_presents++;  // presented without a composed image (chapter 12.4)
   }
 };
-
-// 06.3 `normal` half-pixel mode: m = s + 0.2 (s even), s + 0.3 (s odd with bit 1 clear), s + 0.1 (otherwise).
-static float scale_offset_normal(std::uint32_t scale) {
-  if (scale % 2u == 0u) return static_cast<float>(scale) + 0.2f;
-  if ((scale & 2u) == 0u) return static_cast<float>(scale) + 0.3f;
-  return static_cast<float>(scale) + 0.1f;
-}
 
 Backend::Backend() : impl_(std::make_unique<Impl>()) {}
 Backend::~Backend() = default;
@@ -1512,19 +1840,21 @@ bool Backend::init(const Options &options, std::string &error) {
     // M12 (06.1, IN-371): GT4_HW_SCALE clamped to the device ceiling s_max = max(1, floor(maxImageDimension2D /
     // 1280)); the 06.3 half-pixel mode sets the vertex shift factor (native: s, normal: m, off: 1).
     const std::uint32_t ceiling = std::max<std::uint32_t>(1u, s.report.max_image_dimension_2d / 1280u);
+    s.scale_ceiling = ceiling;
+    s.launcher_scale = std::min(options.scale, ceiling);
     std::uint32_t scale = options.scale;
+#ifdef GT4_VR_OPENXR
+    // PC VR: the multiplier follows the headset's picture (F2 > GRAPHICS > Render resolution; the launcher's GT4_HW_SCALE without VR),
+    // and from then on the menu and SteamVR's resolution (follow_vr_render_scale).
+    scale = gt4::vr::choose_render_multiplier(scale, ceiling, 3000);
+    _putenv_s("GT4_HW_SCALE", std::to_string(scale).c_str());  // the F3 HUD and the log show the multiplier in use
+#endif
     if (scale > ceiling) {
       std::fprintf(stderr, "[hw] GT4_HW_SCALE=%u is above this device's ceiling %u; using %u\n", scale, ceiling,
                    ceiling);
       scale = ceiling;
     }
-    float shift = static_cast<float>(scale);
-    if (options.half_pixel == HalfPixel::off) {
-      shift = 1.0f;
-    } else if (options.half_pixel == HalfPixel::normal) {
-      shift = scale_offset_normal(scale);
-    }
-    s.renderer->SetScale(scale, shift);
+    s.renderer->SetScale(scale, half_pixel_shift(options.half_pixel, scale));
   }
   if (!s.renderer->Init(handles, error)) {
     s.shutdown();
@@ -1648,7 +1978,16 @@ void Backend::set_age_targets(bool age) {
 }
 
 void Backend::wait_idle() {
-  if (impl_->device) vkDeviceWaitIdle(impl_->device);
+  if (impl_->device) impl_->device_wait_idle_locked();
+}
+
+void Backend::expect_near_layer(std::uint32_t passes) {
+  if (impl_->renderer) impl_->renderer->ExpectNearLayer(passes);
+}
+
+bool Backend::near_layer(std::uint32_t index, std::vector<std::uint32_t> &colour, std::vector<std::uint32_t> &depth, std::uint32_t &width,
+                         std::uint32_t &height) {
+  return impl_->renderer && impl_->renderer->ReadNearLayer(index, colour, depth, width, height);
 }
 
 bool Backend::scanout(ScanoutRequest &request) {
@@ -1724,7 +2063,7 @@ void Backend::detach_window() {
   if (!s.device) return;
   if (s.renderer) s.renderer->SetAsyncPresentation(false);
   s.pacer_drain();
-  vkDeviceWaitIdle(s.device);
+  s.device_wait_idle_locked();
   s.destroy_swapchain();
   if (s.surface) vkDestroySurfaceKHR(s.instance, s.surface, nullptr);
   s.surface = VK_NULL_HANDLE;
@@ -1786,13 +2125,47 @@ bool Backend::end_frame(PresentPhase phase) {
     const std::uint64_t aspect = s.display_aspect.load(std::memory_order_relaxed);
     const PresentRect rect = present_rect_for(s.extent.width, s.extent.height, display_aspect_fill(aspect),
                                               display_aspect_ratio(aspect));
+#ifdef GT4_VR_OPENXR
+    // PC VR: the headset gets the picture as the renderer drew it (640 x 448 times the multiplier; the eye pass resamples each eye to
+    // SteamVR's per-eye size); the window shows it scaled down. The multiplier follows SteamVR's resolution setting first, with the
+    // game paused while it changes (follow_vr_render_scale).
+    if (gt4::vr::active()) {
+      s.follow_vr_render_scale();
+      s.renderer->SetPresentSize(0, 0);
+    } else {
+      s.renderer->SetPresentSize(rect.width, rect.height);
+    }
+#else
     s.renderer->SetPresentSize(rect.width, rect.height);
+#endif
   }
   hwgs::writeback::GpuFrame gpuFrame;
   if (s.renderer->ComposeFrameGpu(gpuFrame)) {
     // IN-364: composed on the GPU; the present copies the display image (no CPU pixels, no upload).
     s.frameOnGpu = true;
     s.gpuImage = reinterpret_cast<VkImage>(gpuFrame.image);
+    s.sceneDepthImage = reinterpret_cast<VkImage>(gpuFrame.sceneDepthImage);  // PC VR depth stereo
+    s.sceneDepthWidth = gpuFrame.sceneDepthWidth;
+    s.sceneDepthHeight = gpuFrame.sceneDepthHeight;
+#ifdef GT4_VR_OPENXR
+    s.nearLayers = gt4::vr::NearLayers{};
+    s.nearLayers.hud_pre = reinterpret_cast<VkImage>(gpuFrame.hudPreImage);
+    s.nearLayers.hud_final = reinterpret_cast<VkImage>(gpuFrame.hudFinalImage);
+    s.nearLayers.hud_width = gpuFrame.hudWidth;
+    s.nearLayers.hud_height = gpuFrame.hudHeight;
+    s.nearLayers.frame_id = gpuFrame.nearFrameId;
+    s.nearLayers.frame_left = gpuFrame.nearFrameIdLeft;
+    s.nearLayers.frame_right = gpuFrame.nearFrameIdRight;
+    if (gpuFrame.nearCount == 3) {
+      s.nearLayers.count = 3;
+      s.nearLayers.width = gpuFrame.nearWidth;
+      s.nearLayers.height = gpuFrame.nearHeight;
+      for (int i = 0; i < 3; ++i) {
+        s.nearLayers.colour[i] = reinterpret_cast<VkImage>(gpuFrame.nearColourImage[i]);
+        s.nearLayers.depth[i] = reinterpret_cast<VkImage>(gpuFrame.nearDepthImage[i]);
+      }
+    }
+#endif
     s.frame.valid = true;
     s.frame.width = gpuFrame.width;
     s.frame.height = gpuFrame.height;
@@ -1801,6 +2174,28 @@ bool Backend::end_frame(PresentPhase phase) {
     s.frameOnGpu = false;
     s.renderer->ComposeFrame(s.frame, hwgs::writeback::ComposeKind::Presentation);
   }
+#ifdef GT4_VR_OPENXR
+  // PC VR: every composed picture goes to the headset now, whether or not the window shows it (the window's present leaves pictures
+  // out when the display is behind; the headset paces itself, vr_openxr.hpp).
+  if (s.present_queue && gt4::vr::active() && s.frame.valid) {
+    // The F2 menu's resolution numbers and the F3 HUD's VR lines.
+    const std::uint32_t multiplier = std::max<std::uint32_t>(s.renderer->Scale(), 1u);
+    if (s.frameOnGpu) gt4::vr::note_render_multiplier(multiplier, s.frame.width / multiplier, s.frame.height / multiplier);
+    if (s.hud_layer && s.composedFrames % 30 == 0) {
+      const gt4::vr::ResolutionReport report = gt4::vr::resolution_report();
+      s.hud_layer->set_vr(report.eye_width, report.eye_height, report.screen, report.asked_width, report.asked_height, report.refresh_hz);
+    }
+    const std::uint64_t aspect = s.display_aspect.load(std::memory_order_relaxed);
+    const float ratio = display_aspect_fill(aspect) ? static_cast<float>(display_aspect_ratio(aspect)) : 16.0f / 9.0f;
+    if (s.frameOnGpu) {
+      gt4::vr::deliver_picture(s.gpuImage, nullptr, s.frame.width, s.frame.height, ratio, s.sceneDepthImage, s.sceneDepthWidth,
+                               s.sceneDepthHeight, &s.nearLayers);
+    } else if (s.frame.pixels.size() >= std::size_t{s.frame.width} * s.frame.height) {
+      gt4::vr::deliver_picture(VK_NULL_HANDLE, s.frame.pixels.data(), s.frame.width, s.frame.height, ratio, VK_NULL_HANDLE, 0, 0,
+                               nullptr);
+    }
+  }
+#endif
   s.presentedVblank = s.stats.flushes;
   s.composeTotalUs += s.renderer->Timings().composeUs;
   ++s.composedFrames;

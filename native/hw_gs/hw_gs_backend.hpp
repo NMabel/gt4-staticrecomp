@@ -192,6 +192,10 @@ public:
 
   // Builds the display image as present would. M0: no image, returns false (black).
   bool scanout(ScanoutRequest &request);
+  // PC VR near layer (GT4_CORE2_NEAR_LAYER=1): colour and depth words of the first scene pass of the frame that just ended, when
+  // the scene pass ran twice. False otherwise.
+  void expect_near_layer(std::uint32_t passes);
+  bool near_layer(std::uint32_t index, std::vector<std::uint32_t> &colour, std::vector<std::uint32_t> &depth, std::uint32_t &width, std::uint32_t &height);
 
   // Swapchain on an existing HWND (passed as void* to keep this header Win32-free).
   bool attach_window(void *hwnd, std::string &error);

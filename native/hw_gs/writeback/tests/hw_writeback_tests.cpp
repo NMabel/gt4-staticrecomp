@@ -4654,6 +4654,80 @@ int TestCore2DelayedDownloads(const gpu::VulkanHandles& handles) {
     return failures == 0 ? 0 : 1;
 }
 
+// hw_core2_rescale (PC VR live render resolution, core2::Renderer::Rescale): an 8 x 4 sprite drawn at 2x survives a change to 3x
+// and then to 1x, through GS memory: after each change a download reads its colour, a sprite drawn at the new scale lands beside
+// it, and the renderer reports the new scale. A change to the scale in use does nothing.
+int TestCore2Rescale(const gpu::VulkanHandles& handles) {
+    auto rgbaq = [](uint32_t colour) { return uint64_t{colour} | (uint64_t{0x3F800000u} << 32); };
+    auto xyz = [](uint32_t x, uint32_t y) { return uint64_t{x * 16} | (uint64_t{y * 16} << 16); };
+    _putenv_s("GT4_CORE2_CPU_SPRITES", "0");  // the sprites on the GPU, in the scaled target
+    _putenv_s("GT4_HW_CORE", "2");
+    writeback::Renderer renderer;
+    _putenv_s("GT4_HW_CORE", "");
+    _putenv_s("GT4_CORE2_CPU_SPRITES", "");
+    renderer.SetScale(2, 2.0f);
+    std::string error;
+    if (!renderer.Init(handles, error) || !renderer.Core2()) {
+        std::printf("hw_core2_rescale: core 2 init failed: %s\n", error.c_str());
+        return 1;
+    }
+    // One packet: an optional sprite (x0 .. x1 - 1, rows 0..3) into a 64-wide CT32 target at 0, then a download of columns 0..15.
+    auto run = [&](bool drawSprite, uint32_t colour, uint32_t x0, uint32_t x1, std::vector<uint32_t>& words) -> bool {
+        std::vector<Qword> stream;
+        const uint32_t count = drawSprite ? 14u : 5u;
+        stream.push_back(PackedTag(count, true, 0, {0xE}));
+        if (drawSprite) {
+            stream.push_back(Qword{uint64_t{0} | (uint64_t{1} << 16), 0x4C});            // FRAME_1: FBP 0, FBW 1, CT32
+            stream.push_back(Qword{uint64_t{64} | (uint64_t{1} << 32), 0x4E});           // ZBUF_1: ZBP 64, ZMSK
+            stream.push_back(Qword{(uint64_t{63} << 16) | (uint64_t{63} << 48), 0x40});  // SCISSOR_1: 0..63 x 0..63
+            stream.push_back(Qword{0, 0x18});                                             // XYOFFSET_1 = 0
+            stream.push_back(Qword{(uint64_t{1} << 16) | (uint64_t{1} << 17), 0x47});    // TEST_1: ZTE, ZTST ALWAYS
+            stream.push_back(Qword{6, 0x00});                                             // PRIM: sprite
+            stream.push_back(Qword{rgbaq(colour), 0x01});
+            stream.push_back(Qword{xyz(x0, 0), 0x05});
+            stream.push_back(Qword{xyz(x1, 4), 0x05});
+        }
+        stream.push_back(Qword{uint64_t{0} | (uint64_t{1} << 16), 0x50});  // BITBLTBUF: SBP 0, SBW 1, CT32
+        stream.push_back(Qword{0, 0x51});                                  // TRXPOS 0, 0
+        stream.push_back(Qword{uint64_t{16} | (uint64_t{4} << 32), 0x52}); // TRXREG 16 x 4
+        stream.push_back(Qword{1, 0x53});                                  // TRXDIR 1: local -> host
+        stream.push_back(Qword{0, 0x7F});                                  // NOP
+        if (!renderer.GifTransfer(1, reinterpret_cast<const uint8_t*>(stream.data()), stream.size() * sizeof(Qword))) return false;
+        words.assign(16 * 4, 0u);
+        const bool read = renderer.ReadFifo(words.data(), words.size() * 4) == words.size() * 4;
+        renderer.Flush();  // VBlank
+        return read;
+    };
+    // Columns 0..7 hold `left`, 8..15 `right` (0: not checked), in all four rows.
+    auto holds = [](const std::vector<uint32_t>& words, uint32_t left, uint32_t right) {
+        for (uint32_t y = 0; y < 4; ++y) {
+            for (uint32_t x = 0; x < 16; ++x) {
+                const uint32_t want = x < 8 ? left : right;
+                if (want != 0 && words[y * 16 + x] != want) return false;
+            }
+        }
+        return true;
+    };
+    const uint32_t first = 0x80204060u, second = 0x80A0C0E0u;
+    int failures = 0;
+    std::vector<uint32_t> words;
+    auto expect = [&](bool ok, const char* what) {
+        std::printf("  %s%s\n", what, ok ? "" : "  WRONG");
+        if (!ok) ++failures;
+    };
+    expect(run(true, first, 0, 8, words) && holds(words, first, 0), "2x: the first sprite");
+    expect(renderer.Rescale(3, 3.0f, error) && renderer.Scale() == 3, "a change to 3x");
+    expect(run(false, 0, 0, 0, words) && holds(words, first, 0), "3x: the first sprite came through GS memory");
+    expect(run(true, second, 8, 16, words) && holds(words, first, second), "3x: a second sprite beside it");
+    expect(renderer.Rescale(3, 3.0f, error) && renderer.Scale() == 3, "a change to the scale in use does nothing");
+    expect(renderer.Rescale(1, 1.0f, error) && renderer.Scale() == 1, "a change to 1x");
+    expect(run(false, 0, 0, 0, words) && holds(words, first, second), "1x: both sprites");
+    expect(!renderer.Failed(), "the renderer did not fail");
+    if (!error.empty()) std::printf("  error: %s\n", error.c_str());
+    std::printf("hw_core2_rescale: %d failures\n", failures);
+    return failures == 0 ? 0 : 1;
+}
+
 // hw_core2_specialised (IN-437): pipelines specialised per draw state (GT4_CORE2_SPECIALIZE=sync: every batch waits
 // for its variant) against the uber pipeline (=0) on the core 2 streams of the other tests: identical images and GS
 // memory, and the 1x streams equal to the CPU reference. Without pixel interlock nothing is specialised.
@@ -6641,6 +6715,7 @@ int main(int argc, char** argv) {
     if (name == "hw_core2_prepare_shaders") return TestCore2PrepareShaders(handles);
     if (name == "hw_core2_shader_guard") return TestCore2ShaderGuard(handles);
     if (name == "hw_core2_delayed_downloads") return TestCore2DelayedDownloads(handles);
+    if (name == "hw_core2_rescale") return TestCore2Rescale(handles);
     if (name == "hw_core2_compute_fills") return TestCore2ComputeFills(handles);
     if (name == "hw_core2_self_texture") return TestCore2SelfTexture(handles);
     if (name == "hw_core2_texture_replacement") return TestCore2TextureReplacement(handles);

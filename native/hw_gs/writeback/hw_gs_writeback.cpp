@@ -3054,6 +3054,12 @@ void Renderer::SetScale(std::uint32_t scale, float scaleOffset) {
 
 std::uint32_t Renderer::Scale() const { return core2_ ? core2_->Scale() : impl_->gpu_.Scale(); }
 
+bool Renderer::Rescale(std::uint32_t scale, float scaleOffset, std::string& error) {
+    if (core2_) return core2_->Rescale(scale, scaleOffset, error);
+    error = "a live render scale change needs CORE2 (GT4_HW_CORE=2)";
+    return false;
+}
+
 bool Renderer::Init(const gpu::VulkanHandles& handles, std::string& error) {
     if (core2_) return core2_->Init(handles, error);
     if (!impl_->gpu_.Init(handles, error)) return false;
@@ -3564,6 +3570,14 @@ void Renderer::SetVerifyShuffle(bool enabled) {
 void Renderer::SetChunksPerSubmission(std::uint32_t chunks) { impl_->gpu_.SetChunksPerSubmission(chunks); }
 
 void Renderer::SetDoubleBuffering(bool enabled) { impl_->gpu_.SetDoubleBuffering(enabled); }
+
+void Renderer::ExpectNearLayer(std::uint32_t passes) {
+    if (core2_) core2_->ExpectNearLayer(passes);
+}
+
+bool Renderer::ReadNearLayer(std::uint32_t index, std::vector<std::uint32_t>& colour, std::vector<std::uint32_t>& depth, std::uint32_t& width, std::uint32_t& height) {
+    return core2_ && core2_->ReadNearLayer(index, colour, depth, width, height);
+}
 
 bool Renderer::ComposeFrameGpu(GpuFrame& out) {
     if (core2_) return core2_->ComposeFrameGpu(out);

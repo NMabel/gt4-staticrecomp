@@ -1,0 +1,35 @@
+#version 450
+// CORE2 generated mip levels (GT4_CORE2_GEN_MIPS, an enhancement the GS does not have; off by default): one level of a texture
+// image built from the level above it, each texel the average of the 2 x 2 texels it covers. The words are RGBA8 (a palette
+// texture decoded to its colours, or a CT32 one), red in the low byte; the layout is the one of the game's own mip levels (IN-428):
+// level n at x = 2^TW, y = 2^TH - (2^TH >> (n - 1)).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, r32ui) uniform uimage2D texels;
+
+layout(push_constant) uniform Push {
+    uint src_x;   // the level above: its origin and size
+    uint src_y;
+    uint src_w;
+    uint src_h;
+    uint dst_x;   // this level: its origin and size
+    uint dst_y;
+    uint dst_w;
+    uint dst_h;
+} pc;
+
+void main() {
+    const uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= pc.dst_w || p.y >= pc.dst_h) return;
+    uvec4 sum = uvec4(0u);
+    for (uint dy = 0u; dy < 2u; ++dy) {
+        for (uint dx = 0u; dx < 2u; ++dx) {
+            const uvec2 s = min(p * 2u + uvec2(dx, dy), uvec2(pc.src_w - 1u, pc.src_h - 1u));
+            const uint w = imageLoad(texels, ivec2(pc.src_x + s.x, pc.src_y + s.y)).x;
+            sum += uvec4(w & 255u, (w >> 8) & 255u, (w >> 16) & 255u, w >> 24);
+        }
+    }
+    const uvec4 c = (sum + 2u) / 4u;
+    imageStore(texels, ivec2(pc.dst_x + p.x, pc.dst_y + p.y), uvec4(c.r | (c.g << 8) | (c.b << 16) | (c.a << 24), 0u, 0u, 0u));
+}

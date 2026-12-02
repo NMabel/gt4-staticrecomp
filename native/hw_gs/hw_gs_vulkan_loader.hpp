@@ -44,6 +44,7 @@
 #define vkDestroySurfaceKHR gt4_hw_vkDestroySurfaceKHR
 #define vkDestroySwapchainKHR gt4_hw_vkDestroySwapchainKHR
 #define vkDeviceWaitIdle gt4_hw_vkDeviceWaitIdle
+#define vkQueueWaitIdle gt4_hw_vkQueueWaitIdle
 #define vkEndCommandBuffer gt4_hw_vkEndCommandBuffer
 #define vkEnumerateDeviceExtensionProperties gt4_hw_vkEnumerateDeviceExtensionProperties
 #define vkEnumeratePhysicalDevices gt4_hw_vkEnumeratePhysicalDevices
@@ -83,6 +84,7 @@ inline PFN_vkDestroySemaphore gt4_hw_vkDestroySemaphore = nullptr;
 inline PFN_vkDestroySurfaceKHR gt4_hw_vkDestroySurfaceKHR = nullptr;
 inline PFN_vkDestroySwapchainKHR gt4_hw_vkDestroySwapchainKHR = nullptr;
 inline PFN_vkDeviceWaitIdle gt4_hw_vkDeviceWaitIdle = nullptr;
+inline PFN_vkQueueWaitIdle gt4_hw_vkQueueWaitIdle = nullptr;
 inline PFN_vkEndCommandBuffer gt4_hw_vkEndCommandBuffer = nullptr;
 inline PFN_vkEnumerateDeviceExtensionProperties gt4_hw_vkEnumerateDeviceExtensionProperties = nullptr;
 inline PFN_vkEnumeratePhysicalDevices gt4_hw_vkEnumeratePhysicalDevices = nullptr;

@@ -120,6 +120,45 @@ void text_checks() {
   check(text_of(unknown[2]) == "FPS:      --" && text_of(unknown[4]) == "CPU:      --" && text_of(unknown[6]) == "Mem:   --",
         "what is not known yet shows as dashes");
   check(unknown[1].right.text.empty(), "no refresh rate until it is known");
+
+  // PC VR: two more lines, the eye resolution OpenXR gets and what SteamVR asks for; no multiplier.
+  SessionFacts vr;
+  vr.gpu_name = "NVIDIA GeForce RTX 4060";
+  vr.scale = "5";
+  vr.output_width = 1166;
+  vr.output_height = 1296;
+  vr.vr = true;
+  const std::vector<Line> waiting = hud_lines(vr, frames, reading);
+  check(waiting.size() == kLineCount + kVrLineCount, "nine lines with a headset");
+  check(text_of(waiting[1]) == "CoreGS 2.0  VR", "no multiplier with a headset");
+  check(text_of(waiting[7]) == "VR eye: --" && text_of(waiting[8]) == "SteamVR: --", "dashes until the headset reported");
+  vr.vr_eye_width = 3200;
+  vr.vr_eye_height = 2240;
+  vr.vr_asked_width = 2016;
+  vr.vr_asked_height = 2240;
+  vr.vr_refresh_hz = 120;
+  const std::vector<Line> eyes = hud_lines(vr, frames, reading);
+  check(text_of(eyes[7]) == "VR eye: 3200x2240" && eyes[7].right.text == "[2 eyes 14.3 MP]", "each eye and both eyes' pixel count");
+  {
+    SessionFacts index = vr;
+    index.vr_eye_width = 2016;
+    index.vr_eye_height = 2240;
+    const std::vector<Line> index_eyes = hud_lines(index, frames, reading);
+    check(text_of(index_eyes[7]) == "VR eye: 2016x2240" && index_eyes[7].right.text == "[2 eyes 9.0 MP]",
+          "Index at SteamVR 100 %: 2 x 2016 x 2240 = 9.0 million pixels");
+    index.vr_eye_width = 4032;
+    index.vr_eye_height = 4480;
+    for (const Line &line : hud_lines(index, frames, reading)) {
+      check(static_cast<int>(text_of(line).size() + 1 + line.right.text.size()) <= kColumns, "a large eye still fits the panel");
+    }
+  }
+  check(text_of(eyes[8]) == "SteamVR: 2016x2240 /eye" && eyes[8].right.text == "120Hz", "SteamVR's per-eye size and the headset's rate");
+  vr.vr_screen = true;
+  const std::vector<Line> screen = hud_lines(vr, frames, reading);
+  check(text_of(screen[7]) == "VR screen: 3200x2240" && screen[7].right.text.empty(), "menus: the virtual screen's picture");
+  for (const Line &line : eyes) {
+    check(static_cast<int>(text_of(line).size() + 1 + line.right.text.size()) <= kColumns, "a VR line fits the panel");
+  }
 }
 
 void canvas_checks() {
@@ -129,6 +168,10 @@ void canvas_checks() {
   check(canvas.graph_top() + canvas.graph_rows() < canvas.height(), "the graph fits the panel");
   check(pixel(canvas, 0, 0) == 0u, "the corners are rounded");
   check(pixel(canvas, canvas.width() - 1, canvas.height() - 1) == 0u, "all four of them");
+  const Canvas with_vr(solid_atlas(), kLineCount + kVrLineCount);
+  check(with_vr.text_rows() == canvas.text_rows() / static_cast<int>(kLineCount) * static_cast<int>(kLineCount + kVrLineCount) &&
+            with_vr.height() > canvas.height() && with_vr.width() == canvas.width(),
+        "a headset's panel is two lines taller");
   const std::uint32_t panel = pixel(canvas, canvas.width() / 2, 1);
   check((panel >> 24) == 0xA0u && (panel & 0xFFFFFFu) == 0u, "the panel is translucent black");
 

@@ -1,0 +1,302 @@
+#version 450
+// PC VR depth stereo (docs/VR.md): builds the left and right eye pictures side by side from one picture and its depth.
+//
+// For an eye offset e from the centre view, a pixel at depth d moves by about P00 * e / d in normalized device units.
+// GT4's GS depth grows towards the viewer as 1 / d (the projection is 1 - 0.2 / d before the GS mapping, so the GS
+// value is an affine function of 1 / d; a value of 0 is infinitely far), so the move is `strength * Z / Zmax` picture
+// widths. Each output pixel searches its row for the source pixel whose move lands on it and keeps the nearest one;
+// where nothing lands (a gap behind a near object) it keeps the farther neighbour.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba8) uniform readonly image2D picture;   // the centre picture (W x H)
+layout(set = 0, binding = 1, r32ui) uniform readonly uimage2D depth;    // the scene's GS depth words (Dw x Dh)
+layout(set = 0, binding = 2, rgba8) uniform writeonly image2D eyes;     // left eye at x < W, right eye at x >= W
+// Dual stereo: the near-layer passes' snapshots (GS words), valid when has_near != 0: the centre pass's depth (what the far picture
+// leaves out), and each eye's own colour and depth.
+layout(set = 0, binding = 3, r32ui) uniform readonly uimage2D near_depth_centre;
+layout(set = 0, binding = 4, r32ui) uniform readonly uimage2D near_colour_left;
+layout(set = 0, binding = 5, r32ui) uniform readonly uimage2D near_depth_left;
+layout(set = 0, binding = 6, r32ui) uniform readonly uimage2D near_colour_right;
+layout(set = 0, binding = 7, r32ui) uniform readonly uimage2D near_depth_right;
+
+// The display buffer before and after the HUD was drawn (GS words): pixels that differ belong to the HUD.
+layout(set = 0, binding = 8, r32ui) uniform readonly uimage2D hud_pre;
+layout(set = 0, binding = 9, r32ui) uniform readonly uimage2D hud_final;
+
+layout(set = 0, binding = 10, r32ui) uniform readonly uimage2D near_colour_centre;
+// The HUD on its own (W x H, hud_out != 0): the picture's HUD pixels, see-through (alpha 0, black) everywhere else. SteamVR shows it
+// as a quad in the car (vr_openxr.cpp), so the eyes are left without it.
+layout(set = 0, binding = 11, rgba8) uniform writeonly image2D hud_image;
+
+layout(push_constant) uniform Constants {
+  int width;          // W
+  int height;         // H
+  int depth_width;    // Dw
+  int depth_height;   // Dh
+  float z_max;        // the largest depth word (Z24: 16777215, Z32: 4294967295)
+  float strength;     // the move of the nearest possible pixel, in picture widths (negative flips the depth)
+  int max_shift;      // the largest move searched, in pixels
+  int has_near;       // 1 when the near-layer images hold this frame's passes
+  int near_width;     // the near layers' size
+  int near_height;
+  int near_clear;     // the near layers' depth word where nothing was drawn
+  int has_hud;        // 1 when hud_pre and hud_final hold this frame's display buffer
+  int hud_width;
+  int hud_height;
+  int debug;          // GT4_VR_DEBUG: 1 shows the near layers' coverage in magenta, 2 the near colour alone
+  int full_eyes;      // 1: the eye passes hold the whole scene, they win wherever they drew something
+  int hud_out;        // 1: the HUD is not drawn into the eyes but written to hud_image (a quad, or no HUD at all)
+} c;
+
+ivec2 near_coord(int x, int y) {
+  return clamp(ivec2((float(x) + 0.5) * float(c.near_width) / float(c.width), (float(y) + 0.5) * float(c.near_height) / float(c.height)),
+               ivec2(0), ivec2(c.near_width - 1, c.near_height - 1));
+}
+
+// True where the HUD drew over the picture pixel (x, y).
+bool hud_at(int x, int y) {
+  if (c.has_hud == 0) return false;
+  const ivec2 h = clamp(ivec2((float(x) + 0.5) * float(c.hud_width) / float(c.width), (float(y) + 0.5) * float(c.hud_height) / float(c.height)),
+                        ivec2(0), ivec2(c.hud_width - 1, c.hud_height - 1));
+  return imageLoad(hud_pre, h).r != imageLoad(hud_final, h).r;
+}
+
+// The display buffer's 16-bit pixel (PSMCT16: red bits 0-4, green 5-9, blue 10-14) as 0..31 per channel.
+vec3 ct16(uint word) {
+  return vec3(float(word & 31u), float((word >> 5) & 31u), float((word >> 10) & 31u));
+}
+
+// The HUD on its own at picture pixel (x, y), premultiplied alpha. GT4 draws its HUD over the scene, some of it as see-through
+// panels (the dark boxes behind the lap times, the position, the tachometer): final = a * hud + (1 - a) * scene. Both the scene
+// before the HUD and the final pixel are known, so the blend is undone where it is plain: every channel darkened by the same
+// factor is a black panel of opacity 1 - factor, every channel moved the same share of the way to white a white one; anything
+// else (text, needles, icons) is solid HUD with the picture's colour. Without this, the panels carried the scene behind them.
+vec4 hud_pixel(int x, int y) {
+  if (c.has_hud == 0) return vec4(0.0);
+  const ivec2 h = clamp(ivec2((float(x) + 0.5) * float(c.hud_width) / float(c.width), (float(y) + 0.5) * float(c.hud_height) / float(c.height)),
+                        ivec2(0), ivec2(c.hud_width - 1, c.hud_height - 1));
+  const uint pre_word = imageLoad(hud_pre, h).r, final_word = imageLoad(hud_final, h).r;
+  if (pre_word == final_word) return vec4(0.0);
+  const vec3 pre = ct16(pre_word), fin = ct16(final_word);
+  const vec3 change = fin - pre;
+  if (max(max(abs(change.r), abs(change.g)), abs(change.b)) <= 1.0) return vec4(0.0);  // dither, not the HUD
+  // A darkening panel: the channels bright enough to measure keep about the same share of their value.
+  if (max(max(change.r, change.g), change.b) <= 1.0) {
+    float low = 2.0, high = -1.0, sum = 0.0, n = 0.0;
+    for (int i = 0; i < 3; ++i) {
+      if (pre[i] < 6.0) continue;
+      const float kept = fin[i] / pre[i];
+      low = min(low, kept);
+      high = max(high, kept);
+      sum += kept;
+      n += 1.0;
+    }
+    if (n >= 2.0 && high - low <= 0.15) return vec4(0.0, 0.0, 0.0, clamp(1.0 - sum / n, 0.0, 1.0));
+  }
+  // A lightening panel: each channel went the same share of the way to white.
+  if (min(min(change.r, change.g), change.b) >= -1.0) {
+    float low = 2.0, high = -1.0, sum = 0.0, n = 0.0;
+    for (int i = 0; i < 3; ++i) {
+      if (pre[i] > 25.0) continue;
+      const float moved = (fin[i] - pre[i]) / (31.0 - pre[i]);
+      low = min(low, moved);
+      high = max(high, moved);
+      sum += moved;
+      n += 1.0;
+    }
+    if (n >= 2.0 && high - low <= 0.15) {
+      const float a = clamp(sum / n, 0.0, 1.0);
+      return vec4(a, a, a, a);
+    }
+  }
+  return vec4(imageLoad(picture, ivec2(x, y)).rgb, 1.0);
+}
+
+// A far-picture pixel the centre near pass drew (the cockpit, the cars): the eyes get those from their own near passes, so the far
+// picture must not move them into the windscreen. A margin of a few pixels each side (the picture is blurred a little at the edges).
+// True where a near pass drew the pixel: its depth was written, or it is a bright colour (parts the game draws without depth writes,
+// such as chrome and brass overlays; the windscreen's faint dark colour does not count).
+bool drawn_c(ivec2 n) {
+  if (int(imageLoad(near_depth_centre, n).r) != c.near_clear) return true;
+  const uint pixel = imageLoad(near_colour_centre, n).r;
+  return max(max(pixel & 255u, (pixel >> 8) & 255u), (pixel >> 16) & 255u) > 12u;
+}
+
+bool excluded(int x, int y) {
+  if (hud_at(x, y)) return true;  // the HUD is kept flat, not moved with the world
+  if (c.has_near == 0) return false;
+  // The margin grows with the picture (its edges are blurred over a few pixels): 8 pixels each side at 2400 wide.
+  const int margin = 2 * max(2, c.width / 600);
+  for (int dx = -margin; dx <= margin; dx += 2) {
+    const ivec2 n = near_coord(clamp(x + dx, 0, c.width - 1), y);
+    if (drawn_c(n)) return true;
+  }
+  return false;
+}
+
+uint depth_word(int x, int y) {
+  const ivec2 d = ivec2((float(x) + 0.5) * float(c.depth_width) / float(c.width),
+                        (float(y) + 0.5) * float(c.depth_height) / float(c.height));
+  return imageLoad(depth, clamp(d, ivec2(0), ivec2(c.depth_width - 1, c.depth_height - 1))).r;
+}
+
+// The move (in pixels, signed for the right eye; the left eye uses the opposite) of the picture pixel at x on row y.
+float shift_at(int x, int y) {
+  return clamp(c.strength * float(c.width) * (float(depth_word(x, y)) / c.z_max), -float(c.max_shift), float(c.max_shift));
+}
+
+// The scene a near pass leaves is the raw one: the game's copy to the display (its post effect) brightens it. Fitted 2026-11-25 on
+// Nurburgring in daylight, from patches of sky, trees, grass and road (final = 1.79 * raw^0.86, within 5 of 255).
+vec3 match_tone(vec3 raw) {
+  return min(vec3(1.0), 1.79 * pow(raw, vec3(0.86)));
+}
+
+// One eye's own render (GS words) at a point in its pixel units, bilinear: a nearest pixel makes edges and fine texture jump a whole
+// pixel at a time as the head moves (shimmer).
+vec3 eye_bilinear(int eye, vec2 p) {
+  const vec2 q = clamp(p - 0.5, vec2(0.0), vec2(float(c.near_width) - 1.001, float(c.near_height) - 1.001));
+  const ivec2 a = ivec2(q);
+  const vec2 t = q - vec2(a);
+  const ivec2 b = min(a + 1, ivec2(c.near_width - 1, c.near_height - 1));
+  vec3 s00, s10, s01, s11;
+  if (eye == 0) {
+    s00 = unpackUnorm4x8(imageLoad(near_colour_left, a).r).rgb;
+    s10 = unpackUnorm4x8(imageLoad(near_colour_left, ivec2(b.x, a.y)).r).rgb;
+    s01 = unpackUnorm4x8(imageLoad(near_colour_left, ivec2(a.x, b.y)).r).rgb;
+    s11 = unpackUnorm4x8(imageLoad(near_colour_left, b).r).rgb;
+  } else {
+    s00 = unpackUnorm4x8(imageLoad(near_colour_right, a).r).rgb;
+    s10 = unpackUnorm4x8(imageLoad(near_colour_right, ivec2(b.x, a.y)).r).rgb;
+    s01 = unpackUnorm4x8(imageLoad(near_colour_right, ivec2(a.x, b.y)).r).rgb;
+    s11 = unpackUnorm4x8(imageLoad(near_colour_right, b).r).rgb;
+  }
+  return mix(mix(s00, s10, t.x), mix(s01, s11, t.x), t.y);
+}
+
+// The eye's render under output pixel (x, y): bilinear when the render is smaller than the picture, the average of a 2 x 2 grid of
+// bilinear samples across the pixel's footprint when it is larger (a higher GT4_HW_SCALE then works as supersampling anti-aliasing).
+vec3 eye_filtered(int eye, int x, int y) {
+  const vec2 ratio = vec2(float(c.near_width) / float(c.width), float(c.near_height) / float(c.height));
+  const vec2 centre = (vec2(x, y) + 0.5) * ratio;
+  if (ratio.x <= 1.2) return eye_bilinear(eye, centre);
+  const vec2 d = ratio * 0.25;
+  return 0.25 * (eye_bilinear(eye, centre + vec2(-d.x, -d.y)) + eye_bilinear(eye, centre + vec2(d.x, -d.y)) +
+                 eye_bilinear(eye, centre + vec2(-d.x, d.y)) + eye_bilinear(eye, centre + vec2(d.x, d.y)));
+}
+
+// The moves of the source pixels a workgroup's search reads (its 64 pixels and `reach` either side), computed once per workgroup:
+// the search reads them reach * 2 + 1 times each, and an image read each time made a cockpit-sized reach (the real move of a
+// point 0.25 m away, about 8 % of the width) cost 3.4 ms more per frame (measured 2026-11-25, RTX 4060, 1920 x 1344).
+const int kMaxReach = 192;
+shared float row_shift[64 + 2 * kMaxReach];
+
+void main() {
+  const int x = int(gl_GlobalInvocationID.x);
+  const int y = int(gl_GlobalInvocationID.y);
+  // The workgroup's row and first pixel are the same for all its invocations, so this is uniform (barrier below).
+  const int group_x = int(gl_WorkGroupID.x) * 64;
+  const int group_eye = group_x < c.width ? 0 : 1;
+  const int group_out_x = group_x - group_eye * c.width;
+  const int reach = min((c.max_shift + 1) / 2, kMaxReach);
+  const bool shared_row = c.full_eyes == 0 && y < c.height && group_out_x + 63 < c.width;  // not a group across the two eyes
+  if (shared_row) {
+    for (int i = int(gl_LocalInvocationID.x); i < 64 + 2 * reach; i += 64) {
+      const int source = group_out_x - reach + i;
+      row_shift[i] = source >= 0 && source < c.width ? shift_at(source, y) : 0.0;
+    }
+  }
+  barrier();
+  if (x >= 2 * c.width || y >= c.height) return;
+  const int eye = x < c.width ? 0 : 1;           // 0 left, 1 right
+  const int out_x = x - eye * c.width;
+  if (c.hud_out != 0 && eye == 0) imageStore(hud_image, ivec2(out_x, y), hud_pixel(out_x, y));
+  const float side = eye == 0 ? 0.5 : -0.5;      // the left eye sees near things moved right, the right eye left
+
+  // Full eye passes: each eye shows its own render as it is (no reprojection, no mixing with the centre picture); only the HUD comes
+  // from the game's picture. Checked 2026-11-25 (work/bin/stereo_check.py): the two renders follow one disparity law to 0.6 px.
+  if (c.full_eyes != 0) {
+    vec4 own = imageLoad(picture, ivec2(out_x, y));  // a frame without eye passes (menus, a replay camera) stays the game's picture
+    if (c.has_near != 0) {
+      own = vec4(match_tone(eye_filtered(eye, out_x, y)), 1.0);
+      if (c.hud_out == 0 && hud_at(out_x, y)) own = imageLoad(picture, ivec2(out_x, y));
+    }
+    imageStore(eyes, ivec2(x, y), own);
+    return;
+  }
+
+  vec4 colour = vec4(0.0);
+  bool from_near = false;
+  uint near_word = 0u;
+  ivec2 n = ivec2(0);
+  if (c.has_near != 0) {
+    // The eye's own near pass wins where it drew something at least as near as the real picture's pixel there (a car behind a hill
+    // is not drawn in the real picture, so the hill's depth is the larger there). No far search is needed for those pixels.
+    n = near_coord(out_x, y);
+    near_word = eye == 0 ? imageLoad(near_depth_left, n).r : imageLoad(near_depth_right, n).r;
+    // Where the centre pass also drew the cockpit or a car, the eye's own pass decides alone (it sorts the cockpit among itself).
+    const bool centre_covered = drawn_c(n);
+    const uint packed_colour = eye == 0 ? imageLoad(near_colour_left, n).r : imageLoad(near_colour_right, n).r;
+    // Full eye passes cover the whole screen (sky, ground and shadows are drawn without depth writes): anything but pure black counts.
+    // A cars-only pass leaves the rest empty, and only bright parts drawn without depth (chrome, brass) count.
+    const uint colour_floor = c.full_eyes != 0 ? 2u : 12u;
+    const bool colour_only = int(near_word) == c.near_clear && max(max(packed_colour & 255u, (packed_colour >> 8) & 255u), (packed_colour >> 16) & 255u) > colour_floor;
+    if (colour_only || (int(near_word) != c.near_clear && (c.full_eyes != 0 || centre_covered || float(near_word) * 1.15 >= float(depth_word(out_x, y))))) {
+      colour = vec4(match_tone(unpackUnorm4x8(packed_colour).rgb), 1.0);
+      from_near = true;
+      if (c.debug == 1) colour = vec4(1.0, 0.0, 1.0, 1.0);
+    }
+  }
+  if (!from_near) {
+    int best = -1;
+    bool bridged = false;
+    vec4 bridge = vec4(0.0);
+    float best_shift = -1e30;
+    // Depth is never negative, so the left eye's pixels only move right (by half the shift) and the right eye's left.
+    for (int k = eye == 0 ? 0 : -reach; k <= (eye == 0 ? reach : 0); ++k) {
+      const int source = out_x - k;
+      if (source < 0 || source >= c.width) continue;
+      const float shift = shared_row ? row_shift[source - (group_out_x - reach)] : shift_at(source, y);
+      // Only a pixel that lands here is checked against the HUD and the near passes' masks (five more reads).
+      if (abs(side * shift - float(k)) <= 0.5 && abs(shift) > best_shift && !excluded(source, y)) {  // lands here; the nearest wins
+        best_shift = abs(shift);
+        best = source;
+      }
+    }
+    if (best < 0) {
+      // A gap: the nearest pixels left and right that the near passes leave to the far picture; the one on the side away from the
+      // near object, so the background shows through, not the near object's edge.
+      int left = -1, right = -1;
+      const int limit = c.has_near != 0 ? c.max_shift + 48 : 1;
+      for (int d = 1; d <= limit && (left < 0 || right < 0); ++d) {
+        if (left < 0 && out_x - d >= 0 && !excluded(out_x - d, y)) left = out_x - d;
+        if (right < 0 && out_x + d < c.width && !excluded(out_x + d, y)) right = out_x + d;
+      }
+      bridged = false;
+      if (c.has_near == 0 && left >= 0 && right >= 0) best = abs(shift_at(left, y)) < abs(shift_at(right, y)) ? left : right;
+      else if (c.has_near != 0 && left >= 0 && right >= 0 && right - left <= 2 * c.max_shift) {
+        // Both sides are background of about the same depth (a thin near object moved away): the strip between them is blended from
+        // the two, not copied from one side (a copy draws a streak along the row).
+        const float dl = float(depth_word(left, y)) + 1.0, dr = float(depth_word(right, y)) + 1.0;
+        if (max(dl, dr) < 1.6 * min(dl, dr)) {
+          bridged = true;
+          bridge = mix(imageLoad(picture, ivec2(left, y)), imageLoad(picture, ivec2(right, y)), float(out_x - left) / float(right - left));
+          best = left;
+        } else {
+          best = eye == 0 ? left : right;
+        }
+      }
+      else if (c.has_near != 0 && (eye == 0 ? left : right) >= 0) best = eye == 0 ? left : right;
+      else if (left >= 0) best = left;
+      else if (right >= 0) best = right;
+      else best = out_x;  // nothing but near pixels on this row
+    }
+    colour = bridged ? bridge : imageLoad(picture, ivec2(best, y));
+    if (c.debug == 2 && c.has_near != 0) {
+      colour = int(near_word) != c.near_clear ? vec4(unpackUnorm4x8(eye == 0 ? imageLoad(near_colour_left, n).r : imageLoad(near_colour_right, n).r).rgb, 1.0) : vec4(0.0, 0.0, 0.4, 1.0);
+    }
+  }
+  // The HUD stays where the game drew it, the same in both eyes (unless it is shown on its own, hud_out).
+  if (c.hud_out == 0 && hud_at(out_x, y)) colour = imageLoad(picture, ivec2(out_x, y));
+  imageStore(eyes, ivec2(x, y), colour);
+}

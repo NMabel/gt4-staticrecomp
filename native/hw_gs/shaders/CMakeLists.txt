@@ -105,6 +105,7 @@ hw_add_shader(core2_patch "${HW_SHADER_DIR}/core2_patch.comp" comp)
 hw_add_shader(core2_reduce "${HW_SHADER_DIR}/core2_reduce.comp" comp)
 hw_add_shader(core2_tone "${HW_SHADER_DIR}/core2_tone.comp" comp)
 hw_add_shader(core2_patch_glm "${HW_SHADER_DIR}/core2_patch_glm.comp" comp)
+hw_add_shader(core2_gen_mip "${HW_SHADER_DIR}/core2_gen_mip.comp" comp)
 hw_add_shader(core2_compose "${HW_SHADER_DIR}/core2_compose.comp" comp)
 hw_add_shader(core2_present_scale "${HW_SHADER_DIR}/core2_present_scale.comp" comp)
 # TASK-135: the performance HUD's panel.

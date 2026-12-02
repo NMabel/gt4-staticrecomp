@@ -15,6 +15,9 @@
 #include "frame_skip.hpp"
 #include "standalone.hpp"
 #include "window.hpp"
+#ifdef GT4_VR_OPENXR
+#include "vr/vr_settings.hpp"
+#endif
 
 #ifdef GT4_GS_STREAM_CLIENT
 #include "gs_stream/gs_stream_client.hpp"
@@ -27,6 +30,9 @@
 #include <io.h>
 
 #include <algorithm>
+#include <csignal>
+#include <cstdint>
+#include <exception>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -212,6 +218,28 @@ void prune_sessions(const std::filesystem::path &sessions) {
   for (const std::string &old : sa::sessions_to_remove(names, sa::kKeepSessions)) std::filesystem::remove_all(sessions / old, error);
 }
 
+// PC VR (GT4_VR=1), for a direct start and a launcher start alike: a screen shape chosen in the headset's menu (saved in vr.ini)
+// also sets the game's own display ratio (TASK-080), so a 32:9 screen gets a 32:9 field of view instead of a stretched 21:9
+// picture (it takes effect at the start after the change; the menu stretches the picture until then). Without one and without
+// GT4_OUTPUT_SIZE (the launcher sends no Resolution with VR on) the ratio is 16:9: the window takes a headset eye's shape
+// (window.cpp), which must not become the game's own display ratio.
+void apply_vr_display_aspect() {
+#ifdef GT4_VR_OPENXR
+  const char *vr = std::getenv("GT4_VR");
+  if (vr == nullptr || std::strcmp(vr, "1") != 0) return;
+  const float ratio = gt4::vr::settings().screen_aspect;
+  const char *output = std::getenv("GT4_OUTPUT_SIZE");
+  if (ratio > 0.0f) {
+    const std::string text = std::to_string(ratio);
+    _putenv_s("GT4_DISPLAY_ASPECT", text.c_str());
+    std::fprintf(stderr, "[vr] GT4_DISPLAY_ASPECT=%s (the VR screen shape from vr.ini)\n", text.c_str());
+  } else if (output == nullptr || *output == '\0') {
+    _putenv_s("GT4_DISPLAY_ASPECT", "16:9");
+    std::fprintf(stderr, "[vr] GT4_DISPLAY_ASPECT=16:9 (no Resolution from the launcher: the headset sizes the window)\n");
+  }
+#endif
+}
+
 int run_standalone(int argc, char **argv) {
   _putenv_s("GT4_DIRECT_START", "1");  // the GS client's message says where the renderer is chosen: no launcher will store it
   const sa::Access access = real_access();
@@ -269,10 +297,15 @@ int run_standalone(int argc, char **argv) {
   std::fprintf(stderr, "[standalone] %s from %s\n", layout->game.id, layout->install_root.string().c_str());
   std::fprintf(stderr, "[standalone] data %s, user %s\n", layout->data_root.string().c_str(), layout->user_root.string().c_str());
   for (const std::string &note : config_notes) std::fprintf(stderr, "[standalone] %s\n", note.c_str());
+  // PC VR: the in-headset menu saves its values beside game.ini (vr_settings.hpp); a value set by the caller wins.
+  if (std::getenv("GT4_VR_CONFIG_FILE") == nullptr) {
+    _putenv_s("GT4_VR_CONFIG_FILE", (layout->config_dir / "vr.ini").string().c_str());
+  }
   for (const auto &[name, value] : resolved.set) {
     _putenv_s(name.c_str(), value.c_str());
     std::fprintf(stderr, "[standalone] %s=%s\n", name.c_str(), value.c_str());
   }
+  apply_vr_display_aspect();
 
   std::vector<std::string> storage;
   storage.push_back(executable.string());
@@ -286,11 +319,44 @@ int run_standalone(int argc, char **argv) {
   return gt4_donor_main(static_cast<int>(storage.size()), pointers.data());
 }
 
+// A stopped run leaves its stack in the log: where the program was, as module + offset (llvm-symbolizer turns them into
+// names with the build's .pdb). Covers std::terminate and abort(), which end the process without any other trace.
+void report_stack(const char *why) {
+  void *frames[48];
+  const USHORT count = CaptureStackBackTrace(0, 48, frames, nullptr);
+  std::fprintf(stderr, "[crash] %s; stack:\n", why);
+  for (USHORT i = 0; i < count; ++i) {
+    HMODULE module = nullptr;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       static_cast<LPCSTR>(frames[i]), &module);
+    char name[MAX_PATH] = "?";
+    if (module) GetModuleFileNameA(module, name, MAX_PATH);
+    const char *base = std::strrchr(name, '\\');
+    std::fprintf(stderr, "[crash]  #%u %s+0x%llX\n", static_cast<unsigned>(i), base ? base + 1 : name,
+                 static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(frames[i]) - reinterpret_cast<std::uintptr_t>(module)));
+  }
+  std::fflush(stderr);
+}
+
+void on_terminate() {
+  report_stack("std::terminate");
+  std::_Exit(3);
+}
+
+void on_abort(int) {
+  report_stack("abort");
+  std::_Exit(3);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
+  std::set_terminate(on_terminate);
+  std::signal(SIGABRT, on_abort);
 #ifdef GT4_HW_SHADER_PREPARE
-  if (argc == 2 && std::string(argv[1]) == "--prepare-shaders") return gt4::hw::prepare_shaders_main();
+  // The 1.3.0-rc16 launcher adds `--prepare-scale N` (TASK-206); this renderer's pipelines do not depend on the scale, so the
+  // options after --prepare-shaders are accepted and not needed (before, they sent the run into a normal start).
+  if (argc >= 2 && std::string(argv[1]) == "--prepare-shaders") return gt4::hw::prepare_shaders_main();
 #endif
 #ifdef GT4_GS_STREAM_CLIENT
   // TASK-116 step 0 (P0 gate): the guest RAM window that turns a READ_FIFO host pointer into an EE address in the
@@ -308,6 +374,7 @@ int main(int argc, char **argv) {
     gt4::fov_adjust::configure_from_environment();  // TASK-160: an invalid GT4_FOV_ADJUST stops the start here
     configure_trigger_range();                       // TASK-161: an invalid GT4_TRIGGER_FULL_RANGE stops the start here
     if (!window && !install_input_replay_without_window()) return 1;
+    apply_vr_display_aspect();  // a launcher start (Play)
     return gt4_donor_main(argc, argv);
   }
   return run_standalone(argc, argv);

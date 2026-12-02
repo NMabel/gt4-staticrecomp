@@ -439,6 +439,9 @@ Environment config_environment(const Config &config) {  Environment out;
   if (const auto *value = get("camera_360")) out.emplace_back("GT4_CAMERA_360", *value);
   if (const auto *value = get("fov_adjust")) out.emplace_back("GT4_FOV_ADJUST", *value);
   if (const auto *value = get("trigger_full_range")) out.emplace_back("GT4_TRIGGER_FULL_RANGE", *value);
+  // PC VR (docs/VR.md): the launcher's "Play in VR" switch and the stereo mode; vr_settings.cpp checks the values.
+  if (const auto *value = get("vr")) out.emplace_back("GT4_VR", *value);
+  if (const auto *value = get("vr_stereo")) out.emplace_back("GT4_VR_STEREO", *value);
   if (const auto *value = get("async_gs"); value && *value == "0") out.emplace_back("GT4_GS_SYNC", "1");
   if (const auto *value = get("performance_report"); value && *value == "1") out.emplace_back("GT4_PERF", "1");
   if (const auto *value = get("check_vu_code"); value && *value != "0") {

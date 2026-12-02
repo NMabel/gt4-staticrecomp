@@ -160,6 +160,30 @@ struct GpuFrame {
     std::uint64_t image = 0;  // the VkImage value (opaque here)
     bool fxaa = false;        // IN-376: `image` is the FXAA output (13.5) instead of the composed display image
     bool presentScaled = false;  // IN-432: `image` is resampled to the window rectangle (width x height)
+    // PC VR (depth stereo, docs/VR.md): the depth buffer of the 3D scene shown in this frame, when there is one: the
+    // VkImage of the depth target (R32_UINT GS words, layout GENERAL), its size in pixels and its GS format.
+    std::uint64_t sceneDepthImage = 0;
+    std::uint32_t sceneDepthWidth = 0;
+    std::uint32_t sceneDepthHeight = 0;
+    std::uint32_t sceneDepthPsm = 0;
+    // PC VR dual stereo (docs/VR.md): the scene snapshots of the near-layer passes the camera hook ran for this frame, in
+    // pass order (centre, left eye, right eye): VkImage values of R32_UINT GS words (colour packed RGBA8, red low; Z24 depth),
+    // layout GENERAL, nearWidth x nearHeight pixels. nearCount is 0 when the frame has none.
+    std::uint32_t nearCount = 0;
+    std::uint32_t nearWidth = 0;
+    std::uint32_t nearHeight = 0;
+    std::uint64_t nearColourImage[3] = {0, 0, 0};
+    std::uint64_t nearDepthImage[3] = {0, 0, 0};
+    // The camera hook's frame number of these snapshots (its announcement's bits 8-31), or with none, of the frame drawn last
+    // (mono / depth stereo); 0 when not known.
+    std::uint32_t nearFrameId = 0;
+    std::uint32_t nearFrameIdLeft = 0, nearFrameIdRight = 0;  // each eye snapshot's frame number (they differ with alternate eyes)
+    // PC VR: the 16-bit display buffer as it was just after the scene copy (before the HUD was drawn into it) and as it is now,
+    // R32_UINT words, layout GENERAL, hudWidth x hudHeight pixels: the pixels that differ are the HUD's. 0 when not known.
+    std::uint64_t hudPreImage = 0;
+    std::uint64_t hudFinalImage = 0;
+    std::uint32_t hudWidth = 0;
+    std::uint32_t hudHeight = 0;
 };
 
 struct FrameOutput {
@@ -270,6 +294,8 @@ public:
     // `scanout` sources, readbacks and every 1x gate are unchanged.
     void SetScale(std::uint32_t scale, float scaleOffset);
     std::uint32_t Scale() const;
+    // PC VR: the scale changed while the game runs (CORE2 only, core2::Renderer::Rescale). False with `error` otherwise.
+    bool Rescale(std::uint32_t scale, float scaleOffset, std::string &error);
 
     // Creates the GPU drawer on an existing device. False with `error` when the GPU path is unusable.
     bool Init(const gpu::VulkanHandles &handles, std::string &error);
@@ -303,6 +329,10 @@ public:
     // composite plan): the GLM is made current for the circuits and the compose kernel records into the display
     // image, then the work is submitted. Returns false (nothing done) when the frame needs the CPU path.
     bool ComposeFrameGpu(GpuFrame &out);
+    // PC VR near layer (core 2 only, GT4_CORE2_NEAR_LAYER=1): the first scene pass of the frame that just ended, when the scene
+    // pass ran twice. False otherwise.
+    void ExpectNearLayer(std::uint32_t passes);
+    bool ReadNearLayer(std::uint32_t index, std::vector<std::uint32_t> &colour, std::vector<std::uint32_t> &depth, std::uint32_t &width, std::uint32_t &height);
     void SetGpuCompose(bool enabled);
     // 13.5 FXAA (GT4_HW_POSTFX=fxaa, IN-376): GPU-composed presentation frames pass through the edge-only FXAA.
     void SetFxaa(bool enabled);

@@ -24,7 +24,10 @@
 
 #include "core2_depth_alias.hpp"
 #include "core2_gpu.hpp"
+#include "core2_gpu_queue.hpp"
 #include "core2_replace.hpp"
+#include "core2_cabin.hpp"
+#include "core2_tuning.hpp"
 #include "core2_upload.hpp"
 #include "hw_batch.hpp"
 #include "hw_clut.hpp"
@@ -276,6 +279,9 @@ struct Target {
     mutable BlockSpan spanValue{};
     mutable bool spanKnown = false;
     bool fullWordWritten = false;         // a 32-bit (or Z32) draw happened: the top byte is the target's
+    // PC VR (depth stereo, docs/VR.md): the depth buffer this colour target was last drawn with (depth writes on).
+    bool sceneDepthKnown = false;
+    BufferView sceneDepth{0, 0, Psm::Z32};
     bool readOnGpu = false;               // IN-408: drawn pixels were read on the GPU (CLUT, GLM) without a readback
     std::uint64_t lastDraw = 0;
     std::uint64_t imageChanges = 0;       // IN-513: changes to the image that are not draws (patches)
@@ -303,6 +309,8 @@ struct TextureEntry {
     std::uint64_t bytes = 0;
     std::uint64_t lastUse = 0;
     std::uint64_t content = 0;  // IN-453: the block key of the decoded blocks (0: unknown)
+    std::uint64_t identity = 0;  // GT4_CORE2_GEN_MIPS: the texels' own hash (TexelIdentity; 0: not computed)
+    bool foliage = false;        // its colours look like grass or a cut-out (fence, tree card): the trees/fences group
 };
 
 // IN-453: a 64-bit hash of one 256-byte GS memory block: four independent lanes of xor-multiply over its 32 words,
@@ -448,7 +456,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     // ---- State ---------------------------------------------------------------------------------------------
     cpuref::LocalMemorySink memory_;
     FrontEnd frontEnd_;
-    Gpu gpu_;
+    GpuQueue gpu_;  // GT4_CORE2_THREADED=1: GPU recording on its own thread (core2_gpu_queue.hpp)
     std::uint32_t scale_ = 1;
     float shift_ = 1.0f;
     bool failed_ = false;
@@ -478,6 +486,11 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     std::uint32_t forcedBilinear_ = 0;
     // IN-434 (C5): GT4_CORE2_ANISO=2|4|8|16 spreads up to that many samples along the long axis of a mipmapped
     // texture's footprint (hw_pixel_uber.frag sample_mipmapped). Off by default (the GS has no anisotropy).
+    // The live value (the VR menu, core2_tuning.hpp) when set, else GT4_CORE2_ANISO.
+    std::uint32_t AnisoLog2() const {
+        const int live = tuning::aniso_log2.load(std::memory_order_relaxed);
+        return live != tuning::kUnset ? static_cast<std::uint32_t>(std::clamp(live, 0, 4)) : anisoLog2_;
+    }
     const std::uint32_t anisoLog2_ = [] {
         const char *v = std::getenv("GT4_CORE2_ANISO");
         const int n = v ? std::atoi(v) : 0;
@@ -652,19 +665,20 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         m.patch = times_.patch;
         m.uploads = times_.uploads;
         m.swizzleBytes = times_.swizzleBytes;
-        m.waitNs = gpu_.Stats().waitNs;
+        m.waitNs = gpu_.StatsSnapshot().waitNs;
         m.readbacks = stats.readbacks;
         m.downloads = stats.downloadReadbacks;
         m.stores = stats.storesBeforeWrite;
         m.keeps = stats.gpuReadKeeps;
         m.created = stats.targetsCreated;
-        m.allocated = gpu_.Stats().imagesAllocated + gpu_.Stats().imageBlocks;  // device allocations
-        m.createdImages = gpu_.Stats().imagesCreated;
-        m.gpuNs = gpu_.Stats().gpuNs;  // finished submissions: lags the VBlank by a submission or two
-        m.fragments = gpu_.Stats().fragments;
-        m.prims = gpu_.Stats().primitives;
-        m.decodes = gpu_.Stats().atlasUploads;
-        m.submits = gpu_.Stats().submissions;
+        const Core2GpuStats &gpuStats = gpu_.StatsSnapshot();  // no wait for the GPU thread (GT4_CORE2_THREADED)
+        m.allocated = gpuStats.imagesAllocated + gpuStats.imageBlocks;  // device allocations
+        m.createdImages = gpuStats.imagesCreated;
+        m.gpuNs = gpuStats.gpuNs;  // finished submissions: lags the VBlank by a submission or two
+        m.fragments = gpuStats.fragments;
+        m.prims = gpuStats.primitives;
+        m.decodes = gpuStats.atlasUploads;
+        m.submits = gpuStats.submissions;
         m.materializations = stats.materializations;
         m.dirty = stats.dirtyPatches;
         return m;
@@ -1450,6 +1464,42 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         MipPlan plan;
         if (!mipmap_) return plan;
         const lod::Tex1Fields f = lod::decode_tex1(tex1);
+        {
+            // GT4_CORE2_MIP_STATS=1: how the game's textured draws use mip levels (none, levels without a mip filter, mipmapped) and
+            // the LOD numbers of the mipmapped ones (LCM, L, K): a diagnostic for shimmer on far textures.
+            static const bool stats = std::getenv("GT4_CORE2_MIP_STATS") != nullptr;
+            if (stats) {
+                static std::uint64_t calls = 0, noLevels = 0, noFilter = 0, mipped = 0, noLevelsIndexed = 0;
+                static std::map<std::uint32_t, std::uint64_t> lods;
+                static std::map<std::uint32_t, std::uint64_t> noLevelPsms;
+                ++calls;
+                if (f.mxl == 0) {
+                    ++noLevels;
+                    if (t.glmIndexed) ++noLevelsIndexed;
+                    ++noLevelPsms[t.glmPsm];
+                }
+                else if (f.mmin < 2 || f.mmin > 5) ++noFilter;
+                else {
+                    ++mipped;
+                    ++lods[(f.lcm ? 1u << 20 : 0u) | (f.l << 16) | (static_cast<std::uint32_t>(f.k_raw) & 0xFFFu) | (f.mxl << 12)];
+                }
+                if (calls % 200000 == 0) {
+                    std::fprintf(stderr, "[core2] mip stats: %llu textured draws: %llu without levels, %llu levels but no mip filter, %llu mipmapped; LOD (lcm l k mxl: draws):",
+                                 static_cast<unsigned long long>(calls), static_cast<unsigned long long>(noLevels),
+                                 static_cast<unsigned long long>(noFilter), static_cast<unsigned long long>(mipped));
+                    int shown = 0;
+                    for (const auto &[key, n] : lods) {
+                        if (shown++ >= 12) break;
+                        const int k = static_cast<int>(key & 0xFFFu) << 20 >> 20;
+                        std::fprintf(stderr, " [%u %u %.2f %u: %llu]", (key >> 20) & 1u, (key >> 16) & 3u, k / 16.0, (key >> 12) & 7u,
+                                     static_cast<unsigned long long>(n));
+                    }
+                    std::fprintf(stderr, "\n[core2] mip stats: without levels: %llu indexed; by psm:", static_cast<unsigned long long>(noLevelsIndexed));
+                    for (const auto &[psm, n] : noLevelPsms) std::fprintf(stderr, " %02x:%llu", psm, static_cast<unsigned long long>(n));
+                    std::fprintf(stderr, "\n");
+                }
+            }
+        }
         if (f.mxl == 0 || f.mmin < 2 || f.mmin > 5) return plan;
         const std::uint32_t tw = t.state.fields[gpu::gpufield::TexLog2W];
         const std::uint32_t th = t.state.fields[gpu::gpufield::TexLog2H];
@@ -1468,13 +1518,143 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         plan.imageWidth = (1u << tw) + std::max(1u, (1u << tw) >> 1);
         plan.imageHeight = 1u << th;
         plan.hash = hash | 1u;
+        // GT4_CORE2_LOD_BIAS=<levels> (an enhancement, off by default): added to the game's K (in sixteenths of a level), so a positive
+        // value picks coarser mip levels (less shimmer on far textures, at a distance the GS LOD does not adapt to the resolution).
+        static const int lodBias16 = [] {
+            const char *v = std::getenv("GT4_CORE2_LOD_BIAS");
+            return v ? static_cast<int>(std::lround(std::atof(v) * 16.0)) : 0;
+        }();
+        const int k = std::clamp(static_cast<int>(f.k_raw) + lodBias16, -2048, 2047);
         plan.info = levels | (f.mmin << 3) | ((f.lcm ? 1u : 0u) << 6) | ((f.l & 3u) << 7) |
-                    ((static_cast<std::uint32_t>(f.k_raw) & 0xFFFu) << 9);
+                    ((static_cast<std::uint32_t>(k) & 0xFFFu) << 9);
         return plan;
+    }
+
+    // GT4_CORE2_GEN_MIPS: the number of levels to generate for this texture (0: none): a memory texture without game levels, of a
+    // power-of-two size at least 8 x 8, whose decoded words are RGBA8 (a palette texture or CT32).
+    std::uint32_t GeneratedMipLevels(const writeback::BatchTranslation &t, std::uint64_t tex1) const {
+        static const bool envOn = [] { const char *v = std::getenv("GT4_CORE2_GEN_MIPS"); return v && *v == '1'; }();
+        const int live = tuning::gen_mips.load(std::memory_order_relaxed);
+        if (!(live != tuning::kUnset ? live != 0 : envOn)) return 0;
+        if (lod::decode_tex1(tex1).mxl != 0) return 0;
+        if (!t.glmIndexed && t.glmPsm != 0x00u) return 0;
+        // Only 3D (perspective, STQ) draws: the HUD, fonts and other 2D sprites (screen-space UV, FST) stay as the game draws them.
+        if (t.state.fields[gpu::gpufield::TexFst] != 0) return 0;
+        // GT4 draws its HUD with STQ too; the 3D world is depth tested (GEQUAL/GREATER), the HUD and other overlays are not.
+        if (t.state.fields[gpu::gpufield::Ztest] == 0 || t.state.fields[gpu::gpufield::Ztst] < 2u) return 0;
+        const std::uint32_t tw = t.state.fields[gpu::gpufield::TexLog2W];
+        const std::uint32_t th = t.state.fields[gpu::gpufield::TexLog2H];
+        if (tw > 10 || th > 10 || t.texWidth != (1u << tw) || t.texHeight != (1u << th) || tw < 3 || th < 3) return 0;
+        return std::min<std::uint32_t>(std::min(tw, th), 6u);
+    }
+
+    // GT4_CORE2_GEN_MIPS texture groups: a texture is known by a hash of its own texels (every 4th row of level 0; the palette is
+    // left out, so a palette animation keeps it), the same whatever GS memory address it was loaded at, so its group does not
+    // change when GT4 streams other textures into that memory as the view turns. Texture packs replace the image, not this hash.
+    // Also whether the texture looks like foliage, from its colours through its palette (a CPU palette; a GPU-written one is not
+    // read here, that texture stays in the road group): more than 5% fully transparent texels (a fence, a tree card, a cut-out), or
+    // green clearly above red and blue on average (grass).
+    std::uint64_t TexelIdentity(const writeback::BatchTranslation &t, bool cpuPalette, bool &foliage) const {
+        const BufferView view{t.glmBp, t.glmBw, static_cast<Psm>(t.glmPsm)};
+        std::vector<std::uint32_t> row(t.texWidth);
+        std::uint64_t h = 0x9E3779B97F4A7C15ull ^ (static_cast<std::uint64_t>(t.texWidth) << 32 | t.texHeight) ^ t.glmPsm;
+        const bool palette = t.glmIndexed && cpuPalette && !t.palette.empty();
+        std::uint64_t sum[3] = {}, texels = 0, clear = 0;
+        for (std::uint32_t y = 0; y < t.texHeight; y += 4) {
+            memory_.Local().readRect(view, 0, y, t.texWidth, 1, row.data());
+            for (std::uint32_t word : row) {
+                h = (h ^ word) * 0x100000001B3ull;
+                const std::uint32_t colour = palette ? t.palette[std::min<std::size_t>(word & 0xFFu, t.palette.size() - 1)] : word;
+                sum[0] += colour & 0xFFu;
+                sum[1] += (colour >> 8) & 0xFFu;
+                sum[2] += (colour >> 16) & 0xFFu;
+                if ((colour >> 24) < 0x10u) ++clear;
+                ++texels;
+            }
+            h ^= h >> 29;
+        }
+        foliage = false;
+        if ((palette || t.glmPsm == 0x00u) && texels != 0) {
+            const bool cutout = clear * 20 > texels;
+            const bool green = sum[1] * 10 > sum[0] * 11 && sum[1] * 10 > sum[2] * 11;
+            foliage = cutout || green;
+        }
+        {
+            // GT4_CORE2_MIP_STATS=1: each new texture's colours and group (to set the grass test from real textures).
+            static const bool stats = std::getenv("GT4_CORE2_MIP_STATS") != nullptr;
+            static int printed = 0;
+            if (stats && printed < 400 && texels != 0) {
+                ++printed;
+                std::fprintf(stderr, "[core2] texture id %016llx %ux%u psm %02x %s avg r %llu g %llu b %llu clear %.1f%% -> %s\n",
+                             static_cast<unsigned long long>(h), t.texWidth, t.texHeight, t.glmPsm,
+                             palette ? "cpu-palette" : t.glmIndexed ? "gpu-palette" : "direct", sum[0] / texels, sum[1] / texels,
+                             sum[2] / texels, 100.0 * static_cast<double>(clear) / static_cast<double>(texels),
+                             foliage ? "foliage" : "road");
+            }
+        }
+        return h == 0 ? 1u : h;
     }
 
     ImageId MemoryTexture(const writeback::BatchTranslation &t, std::uint64_t tex0, std::uint64_t texa, std::uint64_t tex1,
                           std::uint64_t miptbp1, std::uint64_t miptbp2, std::uint32_t &mipInfo) {
+        lastIdentity_ = 0;
+        lastFoliage_ = false;
+        const ImageId image = MemoryTextureDecoded(t, tex0, texa, tex1, miptbp1, miptbp2, mipInfo);
+        // A texture with the game's own mip levels (measured 2026-11-25: the trees, fences and roadside objects; the road, track and
+        // grass have none): the trees/fences group's bias moves the game's own level choice (K; 0 = as the game), and the groups
+        // tint shows them green.
+        if ((mipInfo & 7u) != 0 && (mipInfo & (1u << 24)) == 0 && tuning::gen_mips.load(std::memory_order_relaxed) == 1 &&
+            t.state.fields[gpu::gpufield::Ztest] != 0 && t.state.fields[gpu::gpufield::Ztst] >= 2u) {  // 3D only (not the HUD)
+            const int live = tuning::gen_mips_bias16[tuning::kFoliage].load(std::memory_order_relaxed);
+            const int bias16 = live != tuning::kUnset ? live : 0;
+            const int k = std::clamp((static_cast<int>(mipInfo << 11) >> 20) + bias16, -2048, 2047);
+            mipInfo = (mipInfo & ~((0xFFFu << 9) | (3u << 26) | (1u << 28))) | ((static_cast<std::uint32_t>(k) & 0xFFFu) << 9) |
+                      (static_cast<std::uint32_t>(tuning::kFoliage) << 26) |
+                      (tuning::mip_groups_tint.load(std::memory_order_relaxed) != 0 ? 1u << 28 : 0u);
+        }
+        if ((mipInfo & (1u << 24)) != 0) {
+            // The group: a car texture (one the cars-only centre pass drew), a cut-out texture (alpha tested: grass, trees,
+            // fences), else road and track; then that group's bias (K, sixteenths of a level).
+            const bool alphaTested = t.state.fields[gpu::gpufield::Ate] != 0 && t.state.fields[gpu::gpufield::Atst] != 1u;
+            {
+                // GT4_CORE2_MIP_STATS=1: the alpha test of the generated-mip draws (ATE ATST AREF: draws), to find what tells cut-outs
+                // (grass, trees, fences) from opaque road surfaces.
+                static const bool stats = std::getenv("GT4_CORE2_MIP_STATS") != nullptr;
+                if (stats) {
+                    static std::map<std::uint32_t, std::uint64_t> tests;
+                    static std::uint64_t calls = 0;
+                    ++tests[(t.state.fields[gpu::gpufield::Ate] << 16) | (t.state.fields[gpu::gpufield::Atst] << 8) |
+                            (t.state.fields[gpu::gpufield::Aref] & 0xFFu)];
+                    if (++calls % 100000 == 0) {
+                        std::fprintf(stderr, "[core2] gen mip alpha tests (ate atst aref: draws):");
+                        for (const auto &[k, n] : tests) std::fprintf(stderr, " [%u %u %u: %llu]", k >> 16, (k >> 8) & 0xFFu, k & 0xFFu, static_cast<unsigned long long>(n));
+                        std::fprintf(stderr, "\n");
+                    }
+                }
+            }
+            (void)alphaTested;  // measured: the alpha test does not tell road from foliage in GT4 (kept for GT4_CORE2_MIP_STATS)
+            const int group = (lastIdentity_ != 0 && carTextures_.count(lastIdentity_) != 0) ? tuning::kCars
+                              : lastFoliage_                                                  ? tuning::kFoliage
+                                                                                              : tuning::kRoad;
+            static const int envBias16 = [] {
+                const char *v = std::getenv("GT4_CORE2_GEN_MIPS_BIAS");
+                return std::clamp(v ? static_cast<int>(std::lround(std::atof(v) * 16.0)) : 0, -2048, 2047);
+            }();
+            const int live = tuning::gen_mips_bias16[group].load(std::memory_order_relaxed);
+            const int bias16 = live != tuning::kUnset ? std::clamp(live, -2048, 2047) : envBias16;
+            // GT4_CORE2_MIP_TINT_ALPHA=1 (diagnostic): the tint shows the alpha-test class instead of the group: no test red,
+            // AREF 0 green, AREF 32 blue, AREF 64 or more magenta.
+            static const bool tintAlpha = std::getenv("GT4_CORE2_MIP_TINT_ALPHA") != nullptr;
+            const std::uint32_t aref = t.state.fields[gpu::gpufield::Aref] & 0xFFu;
+            const int shown = !tintAlpha ? group : t.state.fields[gpu::gpufield::Ate] == 0 ? 0 : aref == 0 ? 1 : aref <= 32 ? 2 : 3;
+            mipInfo = (mipInfo & ~((0xFFFu << 9) | (3u << 26))) | ((static_cast<std::uint32_t>(bias16) & 0xFFFu) << 9) |
+                      (static_cast<std::uint32_t>(shown) << 26);
+        }
+        return image;
+    }
+
+    ImageId MemoryTextureDecoded(const writeback::BatchTranslation &t, std::uint64_t tex0, std::uint64_t texa, std::uint64_t tex1,
+                                 std::uint64_t miptbp1, std::uint64_t miptbp2, std::uint32_t &mipInfo) {
         ScopedUs timer(clock_, &PhaseTimes::texture);
         writeback::TextureKey key;
         key.tbp = t.glmBp;
@@ -1485,7 +1665,13 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         // IN-408: a palette with GPU-written halfwords is expanded on the GPU and keyed by the loads that wrote them.
         const std::uint64_t gpuPalette =
             t.glmIndexed ? GpuPaletteKey(t.glmPsm, tex0::Cpsm(tex0), tex0::Csa(tex0)) : 0;
-        if (t.glmIndexed && paletteRows_) {
+        // GT4_CORE2_GEN_MIPS=1 (an enhancement the GS does not have; off by default): a texture the game gives no mip levels gets a
+        // chain built from its colours (a palette texture is decoded through its palette for that), and the pixel shader picks the
+        // level from the pixel's footprint on the screen. Measured 2026-11-25: ~98% of GT4's textured race draws have no levels,
+        // 99.8% of them palette textures (PSMT4, PSMT8); their far texels shimmer at any render scale.
+        const std::uint32_t genLevels = GeneratedMipLevels(t, tex1);
+        const bool expandPalette = t.glmIndexed && (!paletteRows_ || genLevels > 0);
+        if (t.glmIndexed && !expandPalette) {
             key.paletteHash = 0;  // IN-409: the decode holds CLUT indices, whatever the palette
         } else if (t.glmIndexed) {
             key.paletteHash = gpuPalette != 0 ? gpuPalette : writeback::HashPaletteWords(t.palette);
@@ -1496,12 +1682,31 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
             }
         }
         const MipPlan mip = PlanMips(t, tex1, miptbp1, miptbp2);
-        mipInfo = mip.info | (anisoLog2_ << 21);  // IN-434
+        mipInfo = mip.info | (AnisoLog2() << 21);  // IN-434
         if (mip.levels > 0) {
             key.width = mip.imageWidth;
             key.height = mip.imageHeight;
             key.mipHash = mip.hash;
             stats.mipTextures++;
+        } else if (genLevels > 0) {
+            key.width = t.texWidth + std::max(1u, t.texWidth >> 1);
+            key.mipHash = 0x67656E6D6970ull ^ genLevels;  // "genmip": never the key of a game chain
+            // Levels, trilinear (MMIN 5), the bias in K (sixteenths of a level), at least 2 anisotropic samples (the pipeline variant
+            // that computes the footprint), bit 24: a generated chain (hw_pixel_uber.frag sample_mipmapped).
+            static const int envBias16 = [] {
+                const char *v = std::getenv("GT4_CORE2_GEN_MIPS_BIAS");
+                return std::clamp(v ? static_cast<int>(std::lround(std::atof(v) * 16.0)) : 0, -2048, 2047);
+            }();
+            // The texture's group: a car texture (drawn by this frame's cars-only centre pass), a cut-out texture (alpha tested:
+            // grass, trees, fences), else road and track (opaque surfaces).
+            const int group = tuning::kRoad;  // MemoryTexture sets the group and its bias once the texture's identity is known
+            const int liveBias16 = tuning::gen_mips_bias16[group].load(std::memory_order_relaxed);
+            const int genBias16 = liveBias16 != tuning::kUnset ? std::clamp(liveBias16, -2048, 2047) : envBias16;
+            // The anisotropic field is at least 1 (the variant that computes the footprint); bit 25 says the player asked for no
+            // anisotropy (GT4_CORE2_ANISO unset): one sample per pixel.
+            mipInfo = genLevels | (5u << 3) | ((static_cast<std::uint32_t>(genBias16) & 0xFFFu) << 9) |
+                      (std::max(AnisoLog2(), 1u) << 21) | (1u << 24) | (AnisoLog2() == 0 ? 1u << 25 : 0u) |
+                      (static_cast<std::uint32_t>(group) << 26) | (tuning::mip_groups_tint.load(std::memory_order_relaxed) != 0 ? 1u << 28 : 0u);
         }
         const std::uint64_t hash = KeyHash(key);
         const auto texturePsm = memory::decodePsm(t.glmPsm);
@@ -1545,6 +1750,8 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
             UnchangedSince(found->second.span, found->second.sequence)) {
             found->second.lastUse = ++textureUses_;
             stats.atlasHits++;
+            lastIdentity_ = found->second.identity;
+            lastFoliage_ = found->second.foliage;
             return found->second.image;
         }
         // IN-453: the pages changed, but maybe not this texture's blocks (other blocks of its pages were written).
@@ -1556,6 +1763,8 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
                 found->second.sequence = writeSequence_;
                 found->second.lastUse = ++textureUses_;
                 stats.contentHits++;
+                lastIdentity_ = found->second.identity;
+                lastFoliage_ = found->second.foliage;
                 return found->second.image;
             }
         }
@@ -1601,11 +1810,11 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         if (image == kNoImage) return kNoImage;
         if (window) gpu_.SetDecodeWindow(memory_.Local().bytes().data(), windowFirst, windowPages);
         std::string error;
-        if (gpuPalette != 0 && !(t.glmIndexed && paletteRows_) && !FlushClutMirror()) return kNoImage;
+        if (gpuPalette != 0 && !(t.glmIndexed && !expandPalette) && !FlushClutMirror()) return kNoImage;
         // One level (level 0, or a mip level at its place right of level 0, IN-428), decoded the way the texture needs.
         auto decodeLevel = [&](std::uint32_t bp, std::uint32_t bw, std::uint32_t width, std::uint32_t height,
                                std::uint32_t originX, std::uint32_t originY) {
-            if (t.glmIndexed && paletteRows_) {
+            if (t.glmIndexed && !expandPalette) {
                 return gpu_.DecodeTexture(image, bp, bw, t.glmPsm, width, height, nullptr, error, originX, originY);
             }
             if (gpuPalette != 0) {
@@ -1632,6 +1841,16 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
             }
             stats.mipLevelsDecoded++;
         }
+        for (std::uint32_t n = 1; n <= genLevels; ++n) {  // GT4_CORE2_GEN_MIPS: each level from the one above
+            const std::uint32_t srcX = n == 1 ? 0u : t.texWidth;
+            const std::uint32_t srcY = n == 1 ? 0u : t.texHeight - (t.texHeight >> (n - 2));
+            const std::uint32_t dstY = t.texHeight - (t.texHeight >> (n - 1));
+            if (!gpu_.GenerateMipLevel(image, srcX, srcY, std::max(1u, t.texWidth >> (n - 1)), std::max(1u, t.texHeight >> (n - 1)),
+                                       t.texWidth, dstY, std::max(1u, t.texWidth >> n), std::max(1u, t.texHeight >> n), error)) {
+                Fail(error);
+                return kNoImage;
+            }
+        }
         if (overTargets) {
             // IN-408: decoded from targets' pixels written into the GLM, which change without GS memory page versions
             // changing: never kept (a later hit would show the targets as they were, GT4's title backdrop after GT
@@ -1648,6 +1867,9 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         entry.bytes = static_cast<std::uint64_t>(key.width) * key.height * 4u;
         entry.lastUse = ++textureUses_;
         entry.content = content;
+        entry.identity = genLevels > 0 ? TexelIdentity(t, gpuPalette == 0, entry.foliage) : 0;
+        lastIdentity_ = entry.identity;
+        lastFoliage_ = entry.foliage;
         textureBytes_ += entry.bytes;
         textures_[hash] = entry;
         while (textureBytes_ > textureBudget_ && textures_.size() > 1) {
@@ -1869,6 +2091,289 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         SeedFromRecentUploads(*slot);
         return slot;
     }
+
+    // ---- PC VR near layer: snapshots of the scene (see the draw path) ----
+    struct SceneSnapshot {
+        ImageId colour = kNoImage, depth = kNoImage;
+        std::uint32_t width = 0, height = 0;  // native pixels
+    };
+    static constexpr std::uint32_t kMaxSnapshots = 5;
+    SceneSnapshot snapshots_[kMaxSnapshots];
+    std::uint32_t snapshotsWanted_ = 2;  // snapshots that complete the interval's set
+    std::uint32_t nearPasses_ = 0;       // near-layer passes the hook announced (3 for dual stereo)
+    bool fullEyesAnnounced_ = false;     // the two eye passes draw the whole scene (several fills each), not only the cars
+    std::uint32_t bigFillsThisVblank_ = 0;  // end-of-scene fills of this interval (fullEyes: groups of 40 draws or more)
+    std::uint64_t snapshotVblank_ = ~std::uint64_t{0};
+    std::uint32_t snapshotsThisVblank_ = 0;
+    std::uint64_t drawsSinceSceneFill_ = 0;
+    std::uint64_t pairVblank_ = ~std::uint64_t{0};  // the VBlank interval whose two snapshots are in the slots
+    // PC VR: the 16-bit display buffer (bp 0, 640 wide) right after the scene was copied into it, before the HUD draws.
+    ImageId hudPre_ = kNoImage;
+    std::uint32_t hudPreWidth_ = 0, hudPreHeight_ = 0, hudBase_ = 0;
+    std::uint64_t hudPreVblank_ = ~std::uint64_t{0};
+    bool sceneCopyPending_ = false;  // the last draw into the display buffer was the whole-screen scene copy
+
+    // PC VR: the eye and HUD snapshot images are also read by the VR pass in the backend's own command buffers, which Gpu's
+    // "destroy when the GPU is done" does not see (it waits for CORE2's submissions only). An image replaced at a size change
+    // (a camera switch) is destroyed 8 VBlanks later, when every frame that could read it has been shown. Destroying it at
+    // once lost the device (VkResult -4) at camera switches, the F2 menu and starts (2026-11-25).
+    std::vector<std::pair<ImageId, std::uint64_t>> retiredShared_;
+    void RetireSharedImage(ImageId id) { retiredShared_.emplace_back(id, vblanks_); }
+    void DestroyRetiredShared() {
+        std::size_t kept = 0;
+        for (const auto &[id, since] : retiredShared_) {
+            if (vblanks_ >= since + 8) gpu_.DestroyImage(id);
+            else retiredShared_[kept++] = {id, since};
+        }
+        retiredShared_.resize(kept);
+    }
+
+    void TakeHudSnapshot(Target &display) {
+        std::string error;
+        if (hudPre_ == kNoImage || hudPreWidth_ != display.width || hudPreHeight_ != display.height) {
+            if (hudPre_ != kNoImage) RetireSharedImage(hudPre_);
+            hudPre_ = gpu_.CreateImage(display.width, display.height, true, error);
+            hudPreWidth_ = display.width;
+            hudPreHeight_ = display.height;
+        }
+        if (hudPre_ == kNoImage) return;
+        gpu_.CopyImage(display.image, hudPre_, 0, 0, static_cast<std::int32_t>(display.width) - 1, static_cast<std::int32_t>(display.height) - 1, error);
+        hudPreVblank_ = vblanks_;
+        hudBase_ = display.view.basePointer;
+    }
+    std::uint64_t nearExpectedVblank_ = ~std::uint64_t{0};  // the interval a near-layer pass was announced for
+
+    // Called at each end-of-scene fill of an announced interval. A cars-only near pass has one fill, so the interval's first fills are
+    // the previous frame's tail, then the near passes. With full eye passes (GT4_VR_FULL_EYES) every fill counts, whatever its draws (a
+    // head turned sideways leaves only a few draws in each): measured 2026-11-25 (GT4_CORE2_SCENE_FILL_TRACE), a frame is 13 fills in
+    // stream order: the previous frame's tail, the centre pass (cars, then two small groups), the left eye (background, course and
+    // cars, two small), the right eye (the same), the real pass's background. The eye pictures are fills 5 and 9.
+    void NoteSceneFill(Target &colourTarget) {
+        snapshotVblank_ = vblanks_;
+        const std::uint32_t big = bigFillsThisVblank_++;
+        int slot = -1;
+        sceneBase_ = colourTarget.view.basePointer;
+        if (alternate_ || singlePass_) {
+            // Alternate eyes / single-pass stereo: no extra pass; the eyes come from the game's own pass, taken before its
+            // brightening draw.
+        } else if (realIsLeft_) {
+            // Measured 2026-11-25 (GT4_CORE2_SCENE_FILL_TRACE): after the announcement the previous frame's tail (87 draws, then 4, 2),
+            // the right eye's background (56) and course and cars (86), its two small groups, the game's own background. The left eye is
+            // the game's own pass, taken when the game copies it to the display (NoteSceneCopy).
+            if (big == 4) slot = 3;
+        } else if (!fullEyesAnnounced_) {
+            slot = big < snapshotsWanted_ ? static_cast<int>(big) : -1;
+        } else if (big == 1) {
+            slot = 1;  // the centre (cars-only) pass
+        } else if (big == 5) {
+            slot = 2;  // the left eye's course and cars
+        } else if (big == 9) {
+            slot = 3;  // the right eye's course and cars
+        }
+        if (slot >= 0) TakeSceneSnapshot(colourTarget, static_cast<std::uint32_t>(slot));
+    }
+
+    // Car textures: those the cars-only centre pass drew (collected over 300 frames, then used for the next 300).
+    std::unordered_set<std::uint64_t> carTextures_, carTexturesNext_;  // texture identities (TexelIdentity)
+    std::uint64_t lastIdentity_ = 0;  // the identity of the texture MemoryTexture returned last (0: none)
+    bool lastFoliage_ = false;        // and whether its colours look like foliage
+    std::uint32_t carSetFrames_ = 0;
+    bool realIsLeft_ = false;      // GT4_VR_FULL_EYES: the game's own pass is the left eye (announcement bit 5)
+    bool alternate_ = false;       // GT4_VR_ALTERNATE_EYES: the game's own pass is this frame's eye (announcement bit 7)
+    bool alternateRight_ = false;  // and that eye is the right one (bit 0)
+    std::uint32_t eyeFrame_[2] = {0, 0};  // the frame numbers of the left (slot 2) and right (slot 3) eye snapshots
+    // The game's own pass: the snapshots taken before it in this frame, and the slot it fills.
+    std::uint32_t RealPassSnapshotsBefore() const { return alternate_ || singlePass_ ? 0u : 1u; }
+    std::uint32_t RealPassSlot() const { return alternate_ && alternateRight_ ? 3u : 2u; }
+
+    // ---- PC VR single-pass stereo (GT4_VR_EYE_RENDER=single_pass, announcement 0x82) ----
+    // The game's own pass draws the left eye. Every batch drawn into the scene's colour target (and anything drawn into its depth
+    // target) is drawn a second time into twin images, each vertex moved left by its own depth (tuning::sps_px_at_zmax * Z / Zmax):
+    // for a camera moved sideways that move is exact for every point of a triangle (the screen x of a point moves by f * e / d,
+    // and Z, like screen positions, is linear in 1 / d across the triangle). The draw stream is parsed and batched once; only the
+    // GPU draws twice. The twins are the right eye, taken with the left one before the brightening draw.
+    bool singlePass_ = false;       // this frame is single-pass stereo
+    bool singlePassDrawing_ = false;  // between the announcement and the eyes' snapshots: scene draws get a right-eye twin
+    struct Twin {
+        ImageId source = kNoImage, twin = kNoImage;
+        std::uint32_t width = 0, height = 0;
+    };
+    std::vector<Twin> twins_;
+    std::vector<gpu::GpuVertex> twinVertices_;
+    std::vector<gpu::GpuDraw> twinDraws_;
+    std::vector<std::int32_t> twinMoves_;  // each twin vertex's move, 1/16 pixel
+    std::uint64_t twinBatches_ = 0;
+
+    // The twin of a target's image (created, or made again when the target's size changed); kNoImage when it cannot be made.
+    ImageId TwinOf(const Target &target) {
+        for (Twin &t : twins_) {
+            if (t.source != target.image) continue;
+            if (t.width == target.width && t.height == target.height) return t.twin;
+            gpu_.DestroyImage(t.twin);
+            std::string error;
+            t.twin = gpu_.CreateImage(target.width, target.height, true, error);
+            t.width = target.width;
+            t.height = target.height;
+            return t.twin;
+        }
+        std::string error;
+        Twin fresh{target.image, gpu_.CreateImage(target.width, target.height, true, error), target.width, target.height};
+        if (fresh.twin == kNoImage) return kNoImage;
+        twins_.push_back(fresh);
+        return fresh.twin;
+    }
+    ImageId ExistingTwin(ImageId source) const {
+        for (const Twin &t : twins_) {
+            if (t.source == source) return t.twin;
+        }
+        return kNoImage;
+    }
+    // The twin of a target only while it still has the target's size (a target can grow in place, keeping its image number;
+    // the twin follows at its next draw). kNoImage otherwise: copying the grown size out of the smaller twin would read past it.
+    ImageId CurrentTwin(const Target &target) {
+        for (const Twin &t : twins_) {
+            if (t.source != target.image) continue;
+            if (t.width == target.width && t.height == target.height) return t.twin;
+            static int reported = 0;
+            if (reported++ < 10) {
+                std::fprintf(stderr, "[hw] single-pass stereo: twin of image %d is %ux%u, the target %ux%u: not copied\n", target.image, t.width,
+                             t.height, target.width, target.height);
+            }
+            return kNoImage;
+        }
+        return kNoImage;
+    }
+
+    // The right eye's copy of a batch just drawn (see singlePass_). False only on a GPU failure.
+    std::uint64_t twinPrepNs_ = 0, twinDrawNs_ = 0;  // diagnostics: the twin's CPU time (preparing, Gpu::Draw)
+    bool DrawTwin(const DrawBatch &draw, const Target &frameTarget, const Target *depthTarget, std::string &error) {
+        const auto prepStart = std::chrono::steady_clock::now();
+        const ImageId twinFrame = TwinOf(frameTarget);
+        const ImageId twinDepth = depthTarget ? TwinOf(*depthTarget) : kNoImage;
+        if (twinFrame == kNoImage || (depthTarget && twinDepth == kNoImage)) return true;
+        const float pxAtMax = tuning::sps_px_at_zmax.load(std::memory_order_relaxed);
+        // Only batches with a depth target have scene depths; the rest (the sky, fills, full-screen effects) are infinitely far:
+        // no move, and the twin draws the same vertex and primitive lists (no copy).
+        const bool moves = depthTarget && pxAtMax > 0.0f && draw.zMax != 0;
+        if (moves) {
+            twinVertices_ = *draw.vertices;
+            twinDraws_ = *draw.draws;
+            // Each vertex's move in 1/16 pixel, computed once (the vertices and then each primitive's box use it).
+            const float per16 = pxAtMax * 16.0f / static_cast<float>(draw.zMax);
+            twinMoves_.resize(twinVertices_.size());
+            for (std::size_t i = 0; i < twinVertices_.size(); ++i) {
+                gpu::GpuVertex &v = twinVertices_[i];
+                const std::int32_t move16 = static_cast<std::int32_t>(per16 * static_cast<float>(v.z) + 0.5f);
+                twinMoves_[i] = move16;
+                // x is signed 12.4 (it already carries XYOFFSET): a vertex may go left of the screen, as the game's own may.
+                const std::int32_t x = static_cast<std::int16_t>(v.x) - move16;
+                v.x = static_cast<std::uint16_t>(static_cast<std::int16_t>(std::clamp<std::int32_t>(x, INT16_MIN, INT16_MAX)));
+            }
+            // Each primitive's scissor box moves with its vertices (from its nearest and farthest vertex), in whole pixels.
+            const std::int32_t right = static_cast<std::int32_t>(frameTarget.width) - 1;
+            for (gpu::GpuDraw &d : twinDraws_) {
+                std::int32_t least = INT32_MAX, most = INT32_MIN;
+                for (std::uint32_t i = d.first; i < d.first + d.count && i < twinMoves_.size(); ++i) {
+                    least = std::min(least, twinMoves_[i]);
+                    most = std::max(most, twinMoves_[i]);
+                }
+                if (least > most) continue;
+                const std::int32_t lo = -((most + 15) >> 4), hi = -(least >> 4);
+                d.x0 = std::clamp(d.x0 + lo, 0, right);
+                d.x1 = std::clamp(d.x1 + hi, 0, right);
+                if (d.scaledX1 >= d.scaledX0) {
+                    d.scaledX0 = std::clamp(d.scaledX0 + lo, 0, right);
+                    d.scaledX1 = std::clamp(d.scaledX1 + hi, 0, right);
+                }
+            }
+        }
+        DrawBatch twin = draw;
+        twin.frame = twinFrame;
+        twin.depth = twinDepth;
+        if (draw.texture != kNoImage && draw.texture == frameTarget.image) twin.texture = twinFrame;
+        else if (draw.texture != kNoImage && depthTarget && draw.texture == depthTarget->image) twin.texture = twinDepth;
+        if (moves) {
+            twin.vertices = &twinVertices_;
+            twin.draws = &twinDraws_;
+        }
+        ++twinBatches_;
+        const auto drawStart = std::chrono::steady_clock::now();
+        const bool ok = gpu_.Draw(twin, error);
+        const auto end = std::chrono::steady_clock::now();
+        twinPrepNs_ += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(drawStart - prepStart).count());
+        twinDrawNs_ += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(end - drawStart).count());
+        return ok;
+    }
+    std::uint32_t sceneBase_ = 0;  // the scene colour target's base (the last end-of-scene fill's)
+    // GT4_VR_REAL_LEFT diagnostics: where the left eye was taken (before the brightening draw, or at the scene copy).
+    std::uint64_t leftAtTone_ = 0, leftAtCopy_ = 0;
+    std::uint32_t toneDrawsSeen_ = 0, lastToneFix_ = 0;  // this frame's whole-screen Cd * FIX draws after the right eye
+
+    // The game copies its finished scene to the display: with realIsLeft_, the scene target now holds the left eye.
+    void NoteSceneCopy() {
+        if (!realIsLeft_ || snapshotsThisVblank_ != RealPassSnapshotsBefore() || vblanks_ > nearExpectedVblank_ + 2) return;
+        for (Target &t : targets_) {
+            if (t.alive && t.view.basePointer == sceneBase_ && t.view.psm == Psm::Ct32 && t.view.bufferWidth == 10 && !IsDepthClass(t.cls)) {
+                TakeSceneSnapshot(t, RealPassSlot());
+                if (singlePass_) {
+                    TakeSceneSnapshot(t, 3, true);
+                    singlePassDrawing_ = false;
+                }
+                ++leftAtCopy_;
+                if (leftAtCopy_ <= 20 || leftAtCopy_ % 300 == 0) {
+                    std::fprintf(stderr, "[hw] real-left tone: vblank %llu left eye taken at the scene copy (%u Cd*FIX draws since the right eye, last FIX 0x%02X)\n",
+                                 static_cast<unsigned long long>(vblanks_), toneDrawsSeen_, lastToneFix_);
+                }
+                return;
+            }
+        }
+    }
+
+    // `fromTwin`: the single-pass right eye, from the twins of the target and its depth.
+    void TakeSceneSnapshot(Target &colourTarget, std::uint32_t slotIndex, bool fromTwin = false) {
+        const Target *depthTarget = nullptr;
+        if (colourTarget.sceneDepthKnown) {
+            for (const Target &d : targets_) {
+                if (d.alive && IsDepthClass(d.cls) && d.view.basePointer == colourTarget.sceneDepth.basePointer) {
+                    depthTarget = &d;
+                    break;
+                }
+            }
+        }
+        SceneSnapshot &slot = snapshots_[slotIndex];
+        std::string error;
+        const std::uint32_t width = colourTarget.width, height = colourTarget.height;
+        if (slot.colour == kNoImage || slot.width != width || slot.height != height || (depthTarget && slot.depth == kNoImage)) {
+            if (slot.colour != kNoImage) RetireSharedImage(slot.colour);
+            if (slot.depth != kNoImage) RetireSharedImage(slot.depth);
+            slot.colour = gpu_.CreateImage(width, height, true, error);
+            slot.depth = depthTarget ? gpu_.CreateImage(depthTarget->width, depthTarget->height, true, error) : kNoImage;
+            slot.width = width;
+            slot.height = height;
+        }
+        if (slot.colour == kNoImage) return;
+        const ImageId colourSource = fromTwin ? CurrentTwin(colourTarget) : colourTarget.image;
+        const ImageId depthSource = depthTarget ? (fromTwin ? CurrentTwin(*depthTarget) : depthTarget->image) : kNoImage;
+        if (colourSource == kNoImage) return;
+        gpu_.CopyImage(colourSource, slot.colour, 0, 0, static_cast<std::int32_t>(width) - 1, static_cast<std::int32_t>(height) - 1, error);
+        if (depthTarget && slot.depth != kNoImage && depthSource != kNoImage) {
+            gpu_.CopyImage(depthSource, slot.depth, 0, 0, static_cast<std::int32_t>(depthTarget->width) - 1,
+                           static_cast<std::int32_t>(depthTarget->height) - 1, error);
+        }
+        ++snapshotsThisVblank_;
+        if (slotIndex == 2 || slotIndex == 3) eyeFrame_[slotIndex - 2] = announcedFrame_;
+        if (snapshotsThisVblank_ == snapshotsWanted_) {
+            pairVblank_ = vblanks_;
+            pairFrame_ = announcedFrame_;
+        }
+    }
+    std::uint32_t announcedFrame_ = 0;  // the frame number of the last announcement (ExpectNearLayer, bits 8-31)
+    // Mono / depth stereo (announcement bit 6): the announced number, its interval, and the number of the list drawn last.
+    std::uint32_t numberedFrame_ = 0;
+    std::uint64_t numberedVblank_ = ~std::uint64_t{0};
+    std::uint32_t drawnFrame_ = 0;
+    std::uint64_t drawnFrameVblank_ = ~std::uint64_t{0};
+    std::uint32_t pairFrame_ = 0;       // and of the complete set of eye snapshots in the slots
 
     // IN-509: on George V Paris GT4 draws a 256 x 256 Z target at BP 0 every second VBlank, after drawing the same memory
     // at other widths. One VBlank of grace made it old each time, so it was dropped and its memory kept: six readbacks,
@@ -3915,11 +4420,74 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         return true;
     }
 
+    // PC VR cabin shake (tuning::cabin_shake, in a head-tracked cockpit view only; core2_cabin.hpp). Research 2026-11-26: in the 640-wide
+    // picture the game draws every car between two full-screen multiply draws (A=Cd B=0 C=FIX D=0, FIX 127 opening, 255 closing); each car
+    // starts with its own untextured alpha-blended shadow draw, and the player's car is the last car of the block, whose shadow reaches
+    // below the picture and spans most of its width. From that shadow to the closing multiply the batches' vertices move by the shake.
+    bool cabinBlock_ = false, cabinPlayer_ = false;
+    void CabinHook(Batch &batch) {
+        if (frame::Fbw(batch.state.ctx.frame) != 10 || batch.vertices.empty()) return;
+        const std::uint64_t prim = batch.state.effectivePrim;
+        const bool untextured = (prim & (1u << primbit::kTme)) == 0, blended = (prim & (1u << primbit::kAbe)) != 0;
+        std::int32_t least = INT32_MAX, most = INT32_MIN, lowest = INT32_MIN;
+        for (const Vertex &v : batch.vertices) {
+            least = std::min(least, v.x4 >> 4), most = std::max(most, v.x4 >> 4), lowest = std::max(lowest, v.y4 >> 4);
+        }
+        const std::uint64_t alpha = batch.state.ctx.alpha;
+        const std::uint32_t a = alpha & 3u, b = (alpha >> 2) & 3u, c = (alpha >> 4) & 3u, d = (alpha >> 6) & 3u,
+                            fix = static_cast<std::uint32_t>((alpha >> 32) & 0xFFu);
+        if (untextured && blended && most - least >= 600 && batch.vertices.size() <= 24 && a == 1 && b == 2 && c == 2 && d == 2) {
+            if (fix <= 128) {  // the block opens
+                cabinBlock_ = true;
+                cabinPlayer_ = false;
+            } else if (fix >= 250) {  // and closes
+                cabinBlock_ = false;
+                cabinPlayer_ = false;
+            }
+            return;
+        }
+        if (!cabinBlock_) return;
+        if (!cabinPlayer_) {
+            if (untextured && blended && most - least >= 256 && lowest >= 440 && a == 0 && b == 1 && c == 0 && d == 1 &&
+                zbuf::Zmsk(batch.state.ctx.zbuf) == 1 && test::Ate(batch.state.ctx.test) == 0) {
+                cabinPlayer_ = true;
+            } else {
+                return;
+            }
+        }
+        // Diagnostics: GT4_CORE2_CABIN_TEST=<shift x px>,<shift y px>,<roll degrees> moves the player's car by that in any view (a flat window).
+        static const CabinMove testMove = [] {
+            CabinMove m;
+            if (const char *text = std::getenv("GT4_CORE2_CABIN_TEST")) {
+                float x = 0.0f, y = 0.0f, r = 0.0f;
+                if (std::sscanf(text, "%f,%f,%f", &x, &y, &r) >= 2) {
+                    m.shiftX = x, m.shiftY = y, m.roll = r * 3.14159265f / 180.0f;
+                }
+            }
+            return m;
+        }();
+        if (testMove.Any()) {
+            MoveBatchVertices(batch, testMove);
+            return;
+        }
+        if (tuning::cabin_shake.load(std::memory_order_relaxed) == 0 || tuning::cockpit_view.load(std::memory_order_relaxed) == 0) return;
+        const float tanX = static_cast<float>(tuning::view_tan_x256.load(std::memory_order_relaxed)) / 256.0f;
+        if (tanX < 0.1f) return;
+        const float pi180 = 3.14159265f / 180.0f;
+        const float focal = 320.0f / tanX;  // native pixels of the 640-wide picture per radian (small angles)
+        CabinMove move;
+        move.shiftX = focal * std::tan(tuning::cabin_yaw_deg.load(std::memory_order_relaxed) * pi180);
+        move.shiftY = focal * std::tan(tuning::cabin_pitch_deg.load(std::memory_order_relaxed) * pi180);
+        move.roll = tuning::cabin_roll_deg.load(std::memory_order_relaxed) * pi180;
+        MoveBatchVertices(batch, move);
+    }
+
     void OnBatch(Batch &&batch) override {
         ScopedUs batchTimer(clock_, &PhaseTimes::batch);
         if (failed_) return;
         counters.batches++;
         if (!RewriteDepthClear(batch) && frame::Fbmsk(batch.state.ctx.frame) != 0xFFFFFFFFu) lastSceneFrame_ = batch.state.ctx.frame;
+        CabinHook(batch);
         {
             ScopedUs timer(clock_, &PhaseTimes::hook);
             if (ToneHook(batch)) return;
@@ -4096,6 +4664,25 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         if (textureTarget && textureTarget->alive && !ApplyDirty(*textureTarget)) return;
 
         targetsTimer.Stop();
+        // PC VR dual stereo (docs/VR.md): while the hook has the cockpit drawn for the headset (the interval of an announced near-layer
+        // frame), blended draws (windscreen glass, shadows, smoke) leave the depth buffer alone: they are not solid objects, and a
+        // depth-writing windscreen would make the whole road behind it a flat 2D picture in the eye pictures.
+        if (depthUsed && nearExpectedVblank_ != ~std::uint64_t{0} && vblanks_ <= nearExpectedVblank_ + 2 &&
+            t.state.fields[gpu::gpufield::BlendOn] != 0 &&
+            // Only a large draw (the windscreen mesh covers a third of the screen; the chrome and badge batches measured 2026-11-25 are
+            // all far smaller): the other blended parts of the car are solid enough to stay in the near layer.
+            static_cast<std::int64_t>(t.rect.x1 - t.rect.x0 + 1) * (t.rect.y1 - t.rect.y0 + 1) > (640 * 448) / 16) {
+            static const bool keepDepth = std::getenv("GT4_VR_BLEND_DEPTH") != nullptr;
+            if (!keepDepth) t.state.fields[gpu::gpufield::Zmsk] = 1;
+        }
+        {
+            static const bool blendTrace = std::getenv("GT4_VR_BLEND_TRACE") != nullptr;
+            static int traced = 0;
+            if (blendTrace && depthUsed && nearExpectedVblank_ != ~std::uint64_t{0} && vblanks_ == nearExpectedVblank_ + 1 && t.state.fields[gpu::gpufield::BlendOn] != 0 && traced++ < 80) {
+                std::fprintf(stderr, "[blend] vblank=%llu snaps=%u rect=%d,%d,%d,%d verts=%zu draws=%zu tex=%d zmsk=%u\n", static_cast<unsigned long long>(vblanks_), snapshotsThisVblank_,
+                             t.rect.x0, t.rect.y0, t.rect.x1, t.rect.y1, t.vertices.size(), t.draws.size(), t.hasTexture ? 1 : 0, t.state.fields[gpu::gpufield::Zmsk]);
+            }
+        }
         DrawBatch draw;
         draw.frame = frameTarget->image;
         draw.depth = depthTarget ? depthTarget->image : kNoImage;
@@ -4127,8 +4714,23 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
             }
             return range;
         }();
-        if (frameTrace.first >= 0 && static_cast<long long>(vblanks_) >= frameTrace.first &&
-            static_cast<long long>(vblanks_) <= frameTrace.second) {
+        // GT4_CORE2_TRACE_FILE=<path>: while that file exists (checked once a VBlank) the next two VBlanks are traced as with
+        // GT4_CORE2_FRAME_TRACE_AT, and the file is removed (research on a scene the player drives to: touch the file, then play on).
+        static const char *const traceFile = std::getenv("GT4_CORE2_TRACE_FILE");
+        static std::uint64_t traceFileChecked = ~0ull, traceUntil = 0;
+        if (traceFile != nullptr && traceFileChecked != vblanks_) {
+            traceFileChecked = vblanks_;
+            if (std::FILE *flag = std::fopen(traceFile, "rb")) {
+                std::fclose(flag);
+                std::remove(traceFile);
+                traceUntil = vblanks_ + 1;
+                std::fprintf(stderr, "[core2] frame-trace file: tracing VBlanks %llu..%llu\n",
+                             static_cast<unsigned long long>(vblanks_), static_cast<unsigned long long>(traceUntil));
+            }
+        }
+        const bool traceByFile = traceUntil != 0 && vblanks_ <= traceUntil;
+        if (traceByFile || (frameTrace.first >= 0 && static_cast<long long>(vblanks_) >= frameTrace.first &&
+                            static_cast<long long>(vblanks_) <= frameTrace.second)) {
             const std::uint64_t tex0 = batch.state.ctx.tex0;
             std::int32_t x0 = INT32_MAX, y0 = INT32_MAX, x1 = INT32_MIN, y1 = INT32_MIN;
             std::uint32_t u0 = UINT32_MAX, v0 = UINT32_MAX, u1 = 0, v1 = 0, z0 = UINT32_MAX, z1 = 0;
@@ -4160,6 +4762,83 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
                          file.c_str(), x0, y0, x1, y1, u0, v0, u1, v1, t.state.fields[gpu::gpufield::BlendOn],
                          batch.vertices.empty() ? 0u : batch.vertices.front().a, batch.vertices.size());
         }
+        // Diagnostics: GT4_CORE2_SKIP_TEX_FILE=<path>: the file holds texture base blocks (the frame trace's tex=<base>/..., decimal,
+        // separated by commas or spaces); batches drawn with those textures are left out. The file is read again every 30 VBlanks, so the
+        // list can change while the game runs (research: which draws are a car's windows or cabin).
+        static const char *const skipTexFile = std::getenv("GT4_CORE2_SKIP_TEX_FILE");
+        static std::vector<std::uint32_t> skipTexBlocks;
+        static std::vector<std::pair<std::uint32_t, std::uint32_t>> skipIndexRanges;  // "i<first>-<last>": draws of the 640-wide frame by order
+        static std::uint64_t skipTexRead = ~0ull, mainFrameVblank = ~0ull;
+        static std::uint32_t mainFrameIndex = 0;
+        if (skipTexFile != nullptr && (skipTexRead == ~0ull || vblanks_ >= skipTexRead + 30)) {
+            skipTexRead = vblanks_;
+            skipTexBlocks.clear();
+            skipIndexRanges.clear();
+            if (std::FILE *list = std::fopen(skipTexFile, "rb")) {
+                char text[512] = {};
+                const std::size_t got = std::fread(text, 1, sizeof text - 1, list);
+                std::fclose(list);
+                text[got] = 0;
+                for (char *p = text; *p;) {
+                    char *end = nullptr;
+                    if (*p == 'i') {
+                        const unsigned long first = std::strtoul(p + 1, &end, 10);
+                        unsigned long last = first;
+                        if (end && *end == '-') last = std::strtoul(end + 1, &end, 10);
+                        skipIndexRanges.emplace_back(static_cast<std::uint32_t>(first), static_cast<std::uint32_t>(last));
+                        p = end ? end : p + 1;
+                        continue;
+                    }
+                    const unsigned long value = std::strtoul(p, &end, 10);
+                    if (end == p) {
+                        ++p;
+                        continue;
+                    }
+                    skipTexBlocks.push_back(static_cast<std::uint32_t>(value));
+                    p = end;
+                }
+                std::fprintf(stderr, "[core2] skip-tex: %zu textures%s", skipTexBlocks.size(), skipTexBlocks.empty() ? "\n" : ":");
+                for (std::uint32_t b : skipTexBlocks) std::fprintf(stderr, " %u", b);
+                if (!skipTexBlocks.empty()) std::fprintf(stderr, "\n");
+            }
+        }
+        if (t.hasTexture && !skipTexBlocks.empty() &&
+            std::find(skipTexBlocks.begin(), skipTexBlocks.end(), t.glmBp) != skipTexBlocks.end()) {
+            ++drawCounter_;
+            return;
+        }
+        // PC VR "clear windows" (tuning::clear_windows, in a head-tracked cockpit view only): the car's window glass is the batch with a
+        // memory texture, source-alpha blending (A=Cs, B=Cd, C=As, D=Cd), no alpha test, depth test GEQUAL and depth writes on, drawn
+        // into the 640-wide picture (seen in 4 captures of one car, where it was the only such batch; its tint darkens the whole view).
+        if (tuning::clear_windows.load(std::memory_order_relaxed) != 0 && tuning::cockpit_view.load(std::memory_order_relaxed) != 0 &&
+            t.hasTexture && draw.texture == kNoImage && t.frameView.bufferWidth == 10) {
+            namespace gf = gpu::gpufield;
+            const auto &f = t.state.fields;
+            if (f[gf::BlendOn] == 1 && f[gf::BlendA] == 0 && f[gf::BlendB] == 1 && f[gf::BlendC] == 0 && f[gf::BlendD] == 1 &&
+                f[gf::Ate] == 0 && f[gf::Zmsk] == 0 && f[gf::Ztst] == 2) {
+                // Other cars' windows (and small parts that blend the same way) are far smaller on the picture: only the glass
+                // that spans over half of its width is the player's (research 2026-11-26: five matches in a frame with an AI car).
+                std::int32_t glassLeast = INT32_MAX, glassMost = INT32_MIN;
+                for (const Vertex &v : batch.vertices) glassLeast = std::min(glassLeast, v.x4 >> 4), glassMost = std::max(glassMost, v.x4 >> 4);
+                if (glassMost - glassLeast >= 320) {
+                    ++drawCounter_;
+                    return;
+                }
+            }
+        }
+        if (skipTexFile != nullptr && t.frameView.bufferWidth == 10) {
+            if (mainFrameVblank != vblanks_) {
+                mainFrameVblank = vblanks_;
+                mainFrameIndex = 0;
+            }
+            const std::uint32_t index = mainFrameIndex++;
+            for (const auto &range : skipIndexRanges) {
+                if (index >= range.first && index <= range.second) {
+                    ++drawCounter_;
+                    return;
+                }
+            }
+        }
         // Diagnostics: GT4_CORE2_SKIP_DRAWS=<first draw>-<last draw> leaves those batches (numbers from the frame trace) out.
         static const std::pair<long long, long long> skipDraws = [] {
             std::pair<long long, long long> range{-1, -1};
@@ -4189,7 +4868,29 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
             draw.memoryTexture = MemoryTexture(t, batch.state.ctx.tex0, batch.state.env.texa, batch.state.ctx.tex1,
                                                batch.state.ctx.miptbp1, batch.state.ctx.miptbp2, draw.mipInfo);
             if (draw.memoryTexture == kNoImage) return;
-            if (t.glmIndexed && paletteRows_) {
+            if (traceByFile) {
+                std::fprintf(stderr, "[core2] frame-trace identity draw=%llu id=%016llx\n", static_cast<unsigned long long>(drawCounter_),
+                             static_cast<unsigned long long>(lastIdentity_));
+            }
+            // The cars-only centre pass of a full-eyes frame (its draws come after the announcement's first fill): its textures are
+            // car textures (the texture groups of generated mips).
+            if (fullEyesAnnounced_ && !realIsLeft_ && bigFillsThisVblank_ == 1 && vblanks_ <= nearExpectedVblank_ + 2) {
+                if (lastIdentity_ != 0) carTexturesNext_.insert(lastIdentity_);
+            }
+            if ((draw.mipInfo & (1u << 24)) != 0) {
+                // tex_origin_y of a generated chain: the view tangents x 64 (bits 0-7 x, 8-15 y; 0 = not a headset view), the
+                // trees/grass group's bias (bits 16-27, sixteenths of a level) and bit 28: a road-group draw, whose pixels with a
+                // green vertex colour are grass (GT4 paints the same grey texture as tarmac or grass with vertex colours; measured
+                // 2026-11-25: the track's textures are grey, r = g = b).
+                const auto tan64 = [](int x256) { return static_cast<std::uint32_t>(std::clamp(x256 / 4, 0, 255)); };
+                const int liveFoliage = tuning::gen_mips_bias16[tuning::kFoliage].load(std::memory_order_relaxed);
+                const int foliage16 = std::clamp(liveFoliage != tuning::kUnset ? liveFoliage : 0, -2048, 2047);
+                const bool roadGroup = ((draw.mipInfo >> 26) & 3u) == static_cast<std::uint32_t>(tuning::kRoad);
+                draw.mipExtra = tan64(tuning::view_tan_x256.load(std::memory_order_relaxed)) |
+                                (tan64(tuning::view_tan_y256.load(std::memory_order_relaxed)) << 8) |
+                                ((static_cast<std::uint32_t>(foliage16) & 0xFFFu) << 16) | (roadGroup ? 1u << 28 : 0u);
+            }
+            if (t.glmIndexed && paletteRows_ && (draw.mipInfo & (1u << 24)) == 0) {  // a generated chain holds colours
                 draw.paletteRow = PaletteRow(t, batch.state.ctx.tex0, batch.state.env.texa);
                 if (draw.paletteRow < 0) return;
                 draw.palettes = paletteImage_;
@@ -4354,10 +5055,15 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
                 draw.state.fields[gpu::gpufield::Ate] = 0;
             }
         }
-        static const long long traceAt = std::getenv("GT4_CORE2_BATCH_TRACE_AT")
-                                             ? std::atoll(std::getenv("GT4_CORE2_BATCH_TRACE_AT"))
-                                             : -1;  // diagnostics only
-        if (traceAt >= 0 && static_cast<long long>(vblanks_) == traceAt) {
+        // GT4_CORE2_BATCH_TRACE_AT=<vblank> or <first>-<last>: every batch drawn in those intervals (diagnostics only).
+        static const auto traceRange = [] {
+            long long first = -1, last = -1;
+            if (const char *text = std::getenv("GT4_CORE2_BATCH_TRACE_AT")) {
+                if (std::sscanf(text, "%lld-%lld", &first, &last) < 2) last = first;
+            }
+            return std::pair<long long, long long>{first, last};
+        }();
+        if (traceRange.first >= 0 && static_cast<long long>(vblanks_) >= traceRange.first && static_cast<long long>(vblanks_) <= traceRange.second) {
             const std::uint64_t tex0 = batch.state.ctx.tex0;
             std::fprintf(stderr,
                          "[core2] batch frame=%u/%u/%02x z=%u tex=%u/%u/%02x from=%s rect=%d,%d,%d,%d prims=%zu "
@@ -4398,14 +5104,87 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
                 stats.mipMaxLevels = std::max<std::uint64_t>(stats.mipMaxLevels, mxl);
             }
         }
+        // PC VR near layer (docs/VR.md). A 640 wide 32-bit colour target gets a full-target constant fill after each group of scene
+        // draws (the end-of-scene fill); with GT4_CORE2_NEAR_LAYER=1 the scene colour and depth are copied just before it, into
+        // the slot of the frame's first or second such group. GT4_CORE2_SCENE_FILL_TRACE=1 lists the fills and the draws between.
+        {
+            static const bool fillTrace = std::getenv("GT4_CORE2_SCENE_FILL_TRACE") != nullptr;
+            static const bool nearEnv = std::getenv("GT4_CORE2_NEAR_LAYER") != nullptr;
+            const bool nearLayer = nearEnv || nearExpectedVblank_ != ~std::uint64_t{0};  // the hook announced a near-layer pass
+            const bool numbered = numberedVblank_ != ~std::uint64_t{0};
+            if ((fillTrace || nearLayer || numbered) && frameTarget->view.psm == Psm::Ct32 && frameTarget->view.bufferWidth == 10) {
+                const bool wholeTarget = t.rect.x0 <= 0 && t.rect.y0 <= 0 && t.rect.x1 >= 639 && t.rect.y1 >= 447;
+                // Mono / depth stereo: the first end-of-scene fill after the interval of a numbered announcement is that frame's
+                // list being drawn (the list runs over the next one or two intervals).
+                if (numbered && draw.constantFill && wholeTarget && vblanks_ >= numberedVblank_ + 1 && vblanks_ <= numberedVblank_ + 2) {
+                    drawnFrame_ = numberedFrame_;
+                    drawnFrameVblank_ = vblanks_;
+                    numberedVblank_ = ~std::uint64_t{0};
+                }
+                // GT4_VR_REAL_LEFT: the game's own pass (the left eye) ends with a whole-screen untextured sprite blended as
+                // Cd * FIX / 128 (ALPHA low byte 0xA9; measured 2026-11-25 on Nurburgring, FIX 0xFF: the scene doubled), which the
+                // extra right-eye pass never gets. The left eye is taken just before it, so both eyes are raw renders with the same
+                // tone. The same draw with FIX 0x7F (no brightening) near the start of the course group, which the right eye's pass
+                // has too, is not the place: the course is not drawn yet. Without a brightening draw the left eye is still taken at
+                // the scene copy (NoteSceneCopy); the log line "[hw] real-left tone" counts both ways.
+                if (realIsLeft_ && nearLayer && wholeTarget && !t.hasTexture && !draw.constantFill && (batch.state.effectivePrim & 0x40u) != 0 &&
+                    (batch.state.ctx.alpha & 0xFFu) == 0xA9u && snapshotsThisVblank_ == RealPassSnapshotsBefore() && vblanks_ <= nearExpectedVblank_ + 2) {
+                    const std::uint32_t fix = static_cast<std::uint32_t>(batch.state.ctx.alpha >> 32) & 0xFFu;
+                    ++toneDrawsSeen_;
+                    lastToneFix_ = fix;
+                    if (fix > 0x80u) {
+                        TakeSceneSnapshot(*frameTarget, RealPassSlot());
+                        if (singlePass_) {
+                            TakeSceneSnapshot(*frameTarget, 3, true);
+                            singlePassDrawing_ = false;
+                        }
+                        ++leftAtTone_;
+                    }
+                }
+                if (draw.constantFill && wholeTarget) {
+                    if (fillTrace) {
+                        std::fprintf(stderr, "[core2] scene fill: vblank=%llu bp=%u after %llu draws\n", static_cast<unsigned long long>(vblanks_),
+                                     frameTarget->view.basePointer, static_cast<unsigned long long>(drawsSinceSceneFill_));
+                    }
+                    // Only a frame the game's hook flagged (ExpectNearLayer) has a near-layer pass; its first two end-of-scene fills
+                    // (after any number of draws) are the real pass and the near pass.
+                    // The list the hook announced executes in the next VBlank interval (the game builds a frame's list while the previous runs).
+                    // At 30 frames per second (frame skip) the list runs over the next two intervals.
+                    if (nearLayer && vblanks_ >= nearExpectedVblank_ + 1 && vblanks_ <= nearExpectedVblank_ + 2 && (fullEyesAnnounced_ || drawsSinceSceneFill_ >= 1u)) NoteSceneFill(*frameTarget);
+                    drawsSinceSceneFill_ = 0;
+                } else {
+                    ++drawsSinceSceneFill_;
+                }
+            }
+        }
+        // PC VR: a whole-screen textured draw into the 16-bit 640 wide display buffer is the scene copy; the next draw into it is the
+        // HUD's first, and the buffer as it is then is kept (the pixels the HUD changes are found by comparing).
+        if ((nearExpectedVblank_ != ~std::uint64_t{0}) && frameTarget->view.psm == Psm::Ct16 && frameTarget->view.bufferWidth == 10) {
+            const bool wholeTarget = t.rect.x0 <= 0 && t.rect.y0 <= 0 && t.rect.x1 >= 639 && t.rect.y1 >= 447;
+            if (wholeTarget && t.hasTexture) {
+                if (!sceneCopyPending_) NoteSceneCopy();  // before the copy draws (the scene target is still the finished scene)
+                sceneCopyPending_ = true;
+            } else if (sceneCopyPending_) {
+                sceneCopyPending_ = false;
+                TakeHudSnapshot(*frameTarget);
+            }
+        }
         std::string error;
         bool drawn = false;
         {
             ScopedUs timer(clock_, &PhaseTimes::draw);
             drawn = gpu_.Draw(draw, error);
-            stats.specialisedBatches = gpu_.Stats().specialisedBatches;
-            stats.computeFills = gpu_.Stats().computeFills;
-            stats.selfCopies = gpu_.Stats().selfCopies;
+            // Single-pass stereo: the scene's colour target (32-bit, 640 wide), or a target that already has a twin (its depth
+            // buffer drawn as colour: the game's depth clear), gets the right eye's copy.
+            if (drawn && singlePassDrawing_ && vblanks_ <= nearExpectedVblank_ + 2 &&
+                ((frameTarget->view.psm == Psm::Ct32 && frameTarget->view.bufferWidth == 10) || ExistingTwin(frameTarget->image) != kNoImage)) {
+                drawn = DrawTwin(draw, *frameTarget, depthTarget, error);
+            }
+            if (!gpu_.Threaded()) {  // threaded, Core2Stats() reads them (an exact read here would wait for every draw)
+                stats.specialisedBatches = gpu_.Stats().specialisedBatches;
+                stats.computeFills = gpu_.Stats().computeFills;
+                stats.selfCopies = gpu_.Stats().selfCopies;
+            }
         }
         if (!drawn) {
             Fail(error);
@@ -4430,6 +5209,8 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
                 depthTarget->lastDraw = number;
                 depthTarget->lastDrawVblank = vblanks_;
                 if (t.zView.psm == Psm::Z32) depthTarget->fullWordWritten = true;
+                frameTarget->sceneDepthKnown = true;
+                frameTarget->sceneDepth = t.zView;
                 if (depthIntoColour_) CarryDepthFillIntoColour(t, *frameTarget, number, draw.constantFill);
             }
         }
@@ -4805,6 +5586,77 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         return true;
     }
 
+    // PC VR (depth stereo, docs/VR.md): the depth buffer of the 3D scene behind the displayed frame. GT4 draws its race
+    // into a 32-bit colour target with a Z24 depth buffer and copies it (post effects included) into the 16-bit display
+    // buffer of the same size (race trace 2026-11-24: scene 6720 + depth 0, display 4480, all 640 x 448). So: the most
+    // recently drawn colour target that was drawn with depth writes and has the displayed size, and its depth target.
+    void FindSceneDepth(const display::DisplayLayout &layout, const bool use[2], writeback::GpuFrame &out) const {
+        std::uint32_t readWidth = 0, readHeight = 0;
+        for (std::size_t i = 0; i < 2; ++i) {
+            if (!use[i]) continue;
+            readWidth = layout.circuits[i].read_width;
+            readHeight = layout.circuits[i].read_height;
+        }
+        const Target *scene = nullptr;
+        for (const Target &t : targets_) {
+            if (!t.alive || IsDepthClass(t.cls) || !t.sceneDepthKnown || t.width != readWidth || t.height != readHeight) continue;
+            if (scene == nullptr || t.lastDraw > scene->lastDraw) scene = &t;
+        }
+        if (scene == nullptr) return;
+        for (const Target &d : targets_) {
+            if (!d.alive || !IsDepthClass(d.cls) || d.view.basePointer != scene->sceneDepth.basePointer) continue;
+            if (d.width != scene->width || d.height != scene->height) continue;
+            out.sceneDepthImage = gpu_.TargetImage(d.image);
+            out.sceneDepthWidth = d.width * scale_;
+            out.sceneDepthHeight = d.height * scale_;
+            out.sceneDepthPsm = static_cast<std::uint32_t>(scene->sceneDepth.psm);
+            return;
+        }
+    }
+
+    // PC VR dual stereo: the snapshots of the frame's near-layer passes (slot 0 is the pass before, slots 1.. the near passes),
+    // when the hook announced them and all of them were taken. Slots 1..3 are the centre, left and right near passes.
+    void FindHud(writeback::GpuFrame &out) const {
+        if (hudPre_ == kNoImage || hudPreVblank_ > vblanks_ || hudPreVblank_ + 2 < vblanks_) return;  // two intervals at 30 frames per second
+        for (const Target &d : targets_) {
+            if (!d.alive || d.view.psm != Psm::Ct16 || d.view.bufferWidth != 10 || d.view.basePointer != hudBase_) continue;
+            if (d.width != hudPreWidth_ || d.height != hudPreHeight_) continue;
+            out.hudPreImage = gpu_.TargetImage(hudPre_);
+            out.hudFinalImage = gpu_.TargetImage(d.image);
+            out.hudWidth = d.width * scale_;
+            out.hudHeight = d.height * scale_;
+            return;
+        }
+    }
+
+    void FindNearLayers(writeback::GpuFrame &out) const {
+        if ((nearPasses_ != 3 && !(realIsLeft_ && nearPasses_ == 1)) || pairVblank_ > vblanks_ || pairVblank_ + 2 < vblanks_) return;  // two intervals at 30 frames per second
+        std::uint32_t width = 0, height = 0;
+        for (std::uint32_t i = 0; i < 3; ++i) {
+            const SceneSnapshot &s = snapshots_[realIsLeft_ && i == 0 ? 2 : 1 + i];  // full eyes: no centre pass
+            if (s.colour == kNoImage || s.depth == kNoImage) return;
+            if (i == 0) { width = s.width; height = s.height; }
+            if (alternate_ && (eyeFrame_[0] == 0 || eyeFrame_[1] == 0)) return;  // until both eyes have a picture
+            if (s.width != width || s.height != height) return;
+        }
+        for (std::uint32_t i = 0; i < 3; ++i) {
+            const std::uint32_t k = realIsLeft_ && i == 0 ? 2u : 1u + i;
+            out.nearColourImage[i] = gpu_.TargetImage(snapshots_[k].colour);
+            out.nearDepthImage[i] = gpu_.TargetImage(snapshots_[k].depth);
+        }
+        out.nearWidth = width * scale_;
+        out.nearHeight = height * scale_;
+        out.nearCount = 3;
+        out.nearFrameId = pairFrame_;
+        out.nearFrameIdLeft = eyeFrame_[0];
+        out.nearFrameIdRight = eyeFrame_[1];
+    }
+
+    // Mono / depth stereo: the number of the frame whose list was drawn in the last two intervals (0 when none).
+    std::uint32_t DrawnFrameNumber() const {
+        return drawnFrameVblank_ <= vblanks_ && drawnFrameVblank_ + 2 >= vblanks_ ? drawnFrame_ : 0u;
+    }
+
     bool ComposeGpu(writeback::GpuFrame &out) {
         out = writeback::GpuFrame{};
         if (failed_ || !gpu_.Ready()) return false;
@@ -4844,11 +5696,12 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
                 }
                 std::fprintf(stderr, " interlaced=%d\n", layout.really_interlaced ? 1 : 0);
                 for (const Target &t : targets_) {
-                    if (!t.alive || IsDepthClass(t.cls)) continue;
-                    std::fprintf(stderr, "[core2]   target bp=%u bw=%u psm=%02x size=%ux%u drawn=%d,%d,%d,%d valid=%d,%d,%d,%d last=%llu\n",
-                                 t.view.basePointer, t.view.bufferWidth, static_cast<unsigned>(t.view.psm), t.width, t.height, t.drawn.x0,
-                                 t.drawn.y0, t.drawn.x1, t.drawn.y1, t.valid.x0, t.valid.y0, t.valid.x1, t.valid.y1,
-                                 static_cast<unsigned long long>(t.lastDraw));
+                    if (!t.alive) continue;
+                    std::fprintf(stderr, "[core2]   %s bp=%u bw=%u psm=%02x size=%ux%u drawn=%d,%d,%d,%d valid=%d,%d,%d,%d last=%llu depth=%d:%u/%02x\n",
+                                 IsDepthClass(t.cls) ? "depth " : "target", t.view.basePointer, t.view.bufferWidth,
+                                 static_cast<unsigned>(t.view.psm), t.width, t.height, t.drawn.x0, t.drawn.y0, t.drawn.x1, t.drawn.y1,
+                                 t.valid.x0, t.valid.y0, t.valid.x1, t.valid.y1, static_cast<unsigned long long>(t.lastDraw),
+                                 t.sceneDepthKnown ? 1 : 0, t.sceneDepth.basePointer, static_cast<unsigned>(t.sceneDepth.psm));
                 }
             }
         }
@@ -4939,8 +5792,93 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         out.image = presentScaled ? gpu_.PresentImage() : fxaa ? gpu_.FxaaImage() : gpu_.DisplayImage();
         out.fxaa = fxaa;
         out.presentScaled = presentScaled;
+        FindSceneDepth(layout, use, out);
+        FindNearLayers(out);
+        if (out.nearFrameId == 0) out.nearFrameId = DrawnFrameNumber();
+        FindHud(out);
         composedVblank_ = vblanks_;
         lastFrame_ = out;
+        return true;
+    }
+
+    // ---- PC VR live render resolution (Renderer::Rescale) -----------------------------------------------------
+    // The format a target's words are read from GS memory in when its image is made again: the whole word of a 32-bit class (the
+    // top byte in memory is the GS's own), the last draw's format otherwise (16-bit formats differ in their swizzle).
+    static Psm MemoryPsmOf(const Target &t) {
+        if (t.cls == FormatClass::Colour32) return Psm::Ct32;
+        if (t.cls == FormatClass::Depth32) return Psm::Z32;
+        return t.view.psm;
+    }
+
+    bool RescaleAll(std::uint32_t scale, float shift, std::string &error) {
+        frontEnd_.FlushBatch(FlushReason::Transfer);
+        // Every drawn area goes to GS memory: from there each target is made again at the new scale.
+        if (!ReadbackAll()) {
+            error = failure_;
+            return false;
+        }
+        // Images at the old scale that are not targets: the single-pass twins, the near-layer and HUD snapshots and the images
+        // waiting to be destroyed (the caller made sure nothing outside CORE2 reads them any more).
+        for (const Twin &t : twins_) gpu_.DestroyImage(t.twin);
+        twins_.clear();
+        for (SceneSnapshot &slot : snapshots_) {
+            if (slot.colour != kNoImage) gpu_.DestroyImage(slot.colour);
+            if (slot.depth != kNoImage) gpu_.DestroyImage(slot.depth);
+            slot = SceneSnapshot{};
+        }
+        pairVblank_ = ~std::uint64_t{0};
+        if (hudPre_ != kNoImage) gpu_.DestroyImage(hudPre_);
+        hudPre_ = kNoImage;
+        hudPreWidth_ = hudPreHeight_ = 0;
+        hudPreVblank_ = ~std::uint64_t{0};
+        for (const auto &[id, since] : retiredShared_) gpu_.DestroyImage(id);
+        retiredShared_.clear();
+        // Delayed downloads reduce images of the old targets: the next download of each rectangle is read back as a first one.
+        delayed_.clear();
+        deinterlace_.Clear();
+        composedVblank_ = ~std::uint64_t{0};
+        lastFrame_ = writeback::GpuFrame{};
+        if (!gpu_.Rescale(scale, shift, error)) {
+            Fail(error);
+            return false;
+        }
+        const std::uint32_t before = scale_;
+        scale_ = std::max<std::uint32_t>(scale, 1u);
+        shift_ = shift;
+        frontEnd_.SetCullUncovered(scale_ <= 1);  // IN-403
+        const std::uint32_t maxSide = gpu_.MaxNativeSide();
+        std::uint32_t remade = 0;
+        for (Target &t : targets_) {
+            if (!t.alive) continue;
+            // What the image held (its defined content, plus memory that was newer than it) comes back from GS memory.
+            PixelRect held = Union(t.valid, t.drawn);
+            for (const Dirty &d : t.dirty) held = Union(held, d.rect);
+            const std::uint32_t width = std::min(t.width, maxSide), height = std::min(t.height, maxSide);
+            // IN-497 as in CreateTarget: a small effect target stays at 1x in Performance Mode.
+            const ImageId image = gpu_.CreateImage(width, height, !(effectTargets1x_ && width <= 256u), error);
+            if (image == kNoImage) {
+                Fail(error);
+                return false;
+            }
+            gpu_.DestroyImage(t.image);
+            t.image = image;
+            t.width = width;
+            t.height = height;
+            t.valid = PixelRect{};
+            t.drawn = PixelRect{};
+            t.readOnGpu = false;
+            t.dirty.clear();
+            t.spanKnown = false;
+            held = Intersect(held, PixelRect{0, 0, static_cast<std::int32_t>(width) - 1, static_cast<std::int32_t>(height) - 1});
+            if (!held.Empty()) t.dirty.push_back(Dirty{held, MemoryPsmOf(t)});
+            t.imageChanges++;  // IN-510: the GLM no longer holds what this image holds
+            if (!ApplyDirty(t)) {
+                error = failure_;
+                return false;
+            }
+            ++remade;
+        }
+        std::fprintf(stderr, "[core2] render scale %ux -> %ux: %u targets made again from GS memory\n", before, scale_, remade);
         return true;
     }
 
@@ -5037,6 +5975,9 @@ void PrintCore2Stats(const Core2Counters &c, const Core2GpuStats &g, std::uint64
 
 Renderer::Renderer() : impl_(std::make_unique<Impl>()) {}
 Renderer::~Renderer() {
+    impl_->stats.specialisedBatches = impl_->gpu_.Stats().specialisedBatches;  // threaded, these are read here only
+    impl_->stats.computeFills = impl_->gpu_.Stats().computeFills;
+    impl_->stats.selfCopies = impl_->gpu_.Stats().selfCopies;
     PrintCore2Stats(impl_->stats, impl_->gpu_.Stats(), impl_->vblanks_, impl_->gpu_.BarrierReport(), impl_->frontEnd_.Clut());
 }
 
@@ -5047,6 +5988,20 @@ void Renderer::SetScale(std::uint32_t scale, float shift) {
 }
 
 std::uint32_t Renderer::Scale() const { return impl_->scale_; }
+
+bool Renderer::Rescale(std::uint32_t scale, float shift, std::string &error) {
+    Impl &s = *impl_;
+    if (s.failed_) {
+        error = s.failure_;
+        return false;
+    }
+    if (!s.gpu_.Ready()) {  // before Init: the scale Init will use
+        SetScale(scale, shift);
+        return true;
+    }
+    if (std::max<std::uint32_t>(scale, 1u) == s.scale_ && shift == s.shift_) return true;
+    return s.RescaleAll(scale, shift, error);
+}
 
 bool Renderer::PrepareShaders(const std::function<void(std::size_t, std::size_t)> &progress, std::string &error) {
     return impl_->gpu_.PrepareShaders(progress, error);
@@ -5175,7 +6130,9 @@ std::size_t Renderer::ReadFifo(void *destination, std::size_t byteCount) {
             if (s.hideFlares_ && *psm == Psm::Ct32 && setup.rrw == 64u && setup.rrh == 8u) {
                 s.zeroRead_ = true;  // IN-441: no readback; the bytes below are replaced by zeros
                 s.stats.hiddenFlareTables++;
-            } else if (!s.delayedDownloads_ || !s.AnswerDelayedDownload(view, rect)) {
+            } else if (!(s.delayedDownloads_ || s.singlePass_) || !s.AnswerDelayedDownload(view, rect)) {
+                // PC VR single-pass stereo also answers it a download late: the right eye's twin draws doubled the GPU work
+                // each wait covered (measured 2026-11-25: 1.6 ms of waiting per VBlank, GT4's light flare visibility test).
                 const std::uint64_t before = s.stats.readbacks;
                 s.readbackReason_ = "download";
                 s.Readback(SpanOfRect(view, rect), &view, &rect);
@@ -5209,6 +6166,9 @@ void Renderer::Flush() {
     static const BlockRange kEverything{0, kAllBlocks};
     s.frontEnd_.VBlank(&kEverything, 1);
     s.frontEnd_.FlushBatch(FlushReason::VBlank);
+    s.DestroyRetiredShared();
+    s.gpu_.MarkFrame();  // before the tuning switch, so a thread change keeps the order of the marks
+    s.gpu_.FollowTuning();  // the F2 menu may move GPU recording on or off its own thread (GT4_CORE2_THREADED)
     ++s.vblanks_;
     if (s.displayRegs_.smode2 & 1u) {
         ++s.counters.vblanksInterlaced;
@@ -5236,6 +6196,9 @@ void Renderer::Flush() {
         s.stats.liveTargets = 0;
         for (const Target &t : s.targets_) s.stats.liveTargets += t.alive ? 1u : 0u;
         s.stats.targetSlots = s.targets_.size();
+        s.stats.specialisedBatches = s.gpu_.Stats().specialisedBatches;  // threaded, these are read here only
+        s.stats.computeFills = s.gpu_.Stats().computeFills;
+        s.stats.selfCopies = s.gpu_.Stats().selfCopies;
         PrintCore2Stats(s.stats, s.gpu_.Stats(), s.vblanks_, s.gpu_.BarrierReport(), s.frontEnd_.Clut());
         if (s.d1Stats_) s.PrintD1Classes();
         const PhaseTimes &p = s.times_;
@@ -5359,6 +6322,95 @@ void Renderer::ComposeFrame(writeback::FrameOutput &out) {
     out.height = frame.height;
 }
 
+void Renderer::ExpectNearLayer(std::uint32_t passes) {
+    Impl &s = *impl_;
+    if ((passes & 0x40u) != 0) {
+        // Mono or depth stereo: only the frame's number (bits 8-31). It belongs to the picture of the list that runs next; the
+        // first end-of-scene fill of that list marks it (see the draw path).
+        s.numberedFrame_ = passes >> 8;
+        s.numberedVblank_ = s.vblanks_;
+        return;
+    }
+    if (s.fullEyesAnnounced_ && s.nearExpectedVblank_ != ~std::uint64_t{0}) {
+        // Slot check (GT4_VR_FULL_EYES): the frame before must have held exactly 13 fills (see NoteSceneFill); any other count means the eye slots took the wrong passes in that frame.
+        static std::uint64_t counts[16] = {};
+        ++counts[std::min<std::uint32_t>(s.bigFillsThisVblank_, 15u)];
+        static std::uint64_t frames = 0;
+        if (++frames % 300 == 0) {
+            std::fprintf(stderr, "[hw] full eyes slot check: big fills per frame");
+            for (int i = 0; i < 16; ++i) if (counts[i]) std::fprintf(stderr, " %d:%llu", i, static_cast<unsigned long long>(counts[i]));
+            std::fprintf(stderr, s.realIsLeft_ ? " (8 is right)\n" : " (13 is right)\n");
+            if (s.realIsLeft_) {
+                std::fprintf(stderr, "[hw] real-left tone: left eye before the brightening draw %llu times, at the scene copy %llu\n",
+                             static_cast<unsigned long long>(s.leftAtTone_), static_cast<unsigned long long>(s.leftAtCopy_));
+            }
+        }
+    }
+    s.toneDrawsSeen_ = 0;
+    s.lastToneFix_ = 0;
+    static const bool fillTrace = std::getenv("GT4_CORE2_SCENE_FILL_TRACE") != nullptr;
+    if (fillTrace) {
+        std::fprintf(stderr, "[core2] announce vblank=%llu passes=0x%x (previous frame: %u big fills)\n", static_cast<unsigned long long>(s.vblanks_), passes,
+                     s.bigFillsThisVblank_);
+    }
+    if (++s.carSetFrames_ >= 300) {
+        s.carTextures_ = std::move(s.carTexturesNext_);
+        s.carTexturesNext_.clear();
+        s.carSetFrames_ = 0;
+    }
+    // A new announced frame: its fills are counted from here, in stream order.
+    s.bigFillsThisVblank_ = 0;
+    s.snapshotsThisVblank_ = 0;
+    impl_->nearExpectedVblank_ = impl_->vblanks_;
+    impl_->announcedFrame_ = passes >> 8;  // bits 8-31: the hook's frame number (its head pose's, HeadPose::frame_id)
+    // The low bits are the number of near-layer passes; bit 4: the eye passes draw the whole scene (GT4_VR_FULL_EYES).
+    impl_->nearPasses_ = passes & 0xFu;
+    impl_->fullEyesAnnounced_ = (passes & 0x30u) != 0;
+    impl_->realIsLeft_ = (passes & 0x20u) != 0;  // the game's own pass is the left eye, one extra pass the right
+    impl_->snapshotsWanted_ = impl_->realIsLeft_ ? 2u : impl_->fullEyesAnnounced_ ? impl_->nearPasses_ : std::min<std::uint32_t>(1 + impl_->nearPasses_, Impl::kMaxSnapshots);
+    // Bit 7: alternate eyes (no extra pass): the game's own pass is one eye (bit 0: the right), taken like real-left's left eye; the
+    // other eye's slot keeps the frame before's picture.
+    // 0x82: single-pass stereo (the game's pass is the left eye; its scene draws get a moved right-eye twin).
+    impl_->singlePass_ = (passes & 0x82u) == 0x82u;
+    impl_->singlePassDrawing_ = impl_->singlePass_;
+    if (impl_->singlePass_) {
+        impl_->nearPasses_ = 1;
+        impl_->fullEyesAnnounced_ = true;
+        impl_->realIsLeft_ = true;
+        impl_->snapshotsWanted_ = 2;
+        static std::uint64_t frames = 0;
+        if (++frames % 600 == 0) {
+            std::fprintf(stderr, "[hw] single-pass stereo: %llu twin batches so far, move at Zmax %.1f px; twin CPU per frame: prepare %.2f ms, draw %.2f ms\n",
+                         static_cast<unsigned long long>(impl_->twinBatches_), tuning::sps_px_at_zmax.load(),
+                         impl_->twinPrepNs_ / 600.0 / 1e6, impl_->twinDrawNs_ / 600.0 / 1e6);
+            impl_->twinPrepNs_ = impl_->twinDrawNs_ = 0;
+        }
+    }
+    impl_->alternate_ = (passes & 0x80u) != 0 && !impl_->singlePass_;
+    if (impl_->alternate_) {
+        impl_->alternateRight_ = (passes & 1u) != 0;
+        impl_->nearPasses_ = 1;
+        impl_->fullEyesAnnounced_ = true;
+        impl_->realIsLeft_ = true;
+        impl_->snapshotsWanted_ = 1;
+    }
+}
+
+bool Renderer::ReadNearLayer(std::uint32_t index, std::vector<std::uint32_t> &colour, std::vector<std::uint32_t> &depth, std::uint32_t &width,
+                             std::uint32_t &height) {
+    Impl &s = *impl_;
+    // The snapshots of the interval that just ended (the call comes after the VBlank advanced the counter).
+    if (s.pairVblank_ > s.vblanks_ || s.pairVblank_ + 2 < s.vblanks_ || index >= Impl::kMaxSnapshots) return false;
+    const Impl::SceneSnapshot &layer = s.snapshots_[index];
+    if (layer.colour == kNoImage || layer.depth == kNoImage) return false;
+    std::string error;
+    const std::uint32_t w = layer.width * s.scale_, h = layer.height * s.scale_;
+    if (!s.gpu_.ReadImage(layer.colour, w, h, colour, error) || !s.gpu_.ReadImage(layer.depth, w, h, depth, error)) return false;
+    width = w;
+    height = h;
+    return true;
+}
+
 void Renderer::SetDisplayField(bool odd) { impl_->oddField_ = odd; }
 void Renderer::SetAgeTargets(bool age) { impl_->ageTargets_ = age; }
 bool Renderer::DisplayField() const { return impl_->oddField_; }
@@ -5387,6 +6439,9 @@ const std::uint8_t *Renderer::Slm() {
 const writeback::Counters &Renderer::GetCounters() const { return impl_->counters; }
 const Core2Counters &Renderer::Core2Stats() const {
     impl_->stats.ropBatches = impl_->gpu_.Stats().ropBatches;
+    impl_->stats.specialisedBatches = impl_->gpu_.Stats().specialisedBatches;
+    impl_->stats.computeFills = impl_->gpu_.Stats().computeFills;
+    impl_->stats.selfCopies = impl_->gpu_.Stats().selfCopies;
     impl_->stats.roadSheensSkipped = impl_->gpu_.Stats().roadSheensSkipped;
     impl_->stats.sheensEarly = impl_->gpu_.Stats().sheensEarly;
     return impl_->stats;

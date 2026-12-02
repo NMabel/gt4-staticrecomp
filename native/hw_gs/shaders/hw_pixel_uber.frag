@@ -202,6 +202,13 @@ bool g_texture_from_target = false;
 // right of level 0 in the same image (level n >= 1 at x = 2^TW, y = 2^TH - (2^TH >> (n - 1)), max(1, size >> n)):
 // bits 0-2 MXL, 3-5 MMIN, 6 LCM, 7-8 L, 9-20 K (signed, 4 fraction bits). Spec 3.6 "full" mode, base level 0.
 bool g_mip = false;
+bool g_mip_gen = false;         // GT4_CORE2_GEN_MIPS: tex_origin_x bit 24, a chain CORE2 generated (level from the screen footprint)
+bool g_mip_gen_single = false;  // bit 25: no anisotropy asked, one sample
+uint g_mip_group = 0u;          // the texture group (0 road, 1 grass/trees/fences, 2 cars), tex_origin_x bits 26-27
+bool g_mip_tint = false;        // bit 28: tint the groups
+float g_mip_periphery = 0.0;    // the level added for the flat render's denser pixels away from its centre (tex_origin_y)
+float g_mip_bias = 0.0;         // this pixel's level bias (K, or the trees/grass bias of a grass pixel in a road-group draw)
+ivec3 g_frag_rgb = ivec3(128);  // the pixel's vertex colour (textured_colour), for the grass probe
 uint g_mip_mxl = 0u;
 uint g_mip_mmin = 0u;
 bool g_mip_lcm = false;
@@ -371,12 +378,49 @@ ivec4 sample_at_lod(int uvs, int uvt, float lod) {
 // on surfaces seen at a grazing angle (the road ahead); the GS LOD from Q then picks a level blurred along the short
 // axis too. With up to N = 2^g_mip_aniso samples spread along the long axis, the LOD drops by log2(samples), so the
 // short axis keeps its detail.
+// Grass, from a pixel's final colour (texel x vertex colour; GT4 paints the same grey texture as tarmac or grass, or uses a green
+// texture): green at least red and 30% above blue, not near black (measured 2026-11-25 on Nurburgring: olive grass passes, warm tarmac not). Grey tarmac (green ~ blue), sky and brown dirt (red above
+// green) fail it.
+bool looks_like_grass(ivec3 c) {
+    return c.g >= c.r && c.g * 10 > c.b * 13 && c.g > 24;
+}
+
+ivec4 sample_game_mipmapped(int uvs, int uvt, float lod);
+
 ivec4 sample_mipmapped(int uvs, int uvt, float q) {
-    float lod = float(g_mip_k) / 16.0;
-    if (!g_mip_lcm && ST_TEX_FST == 0u) {
-        float magnitude = abs(q);
-        lod = magnitude > 0.0 ? lod - log2(magnitude) * float(1u << g_mip_l) : 1.0e9;
+    float lod;
+    // GT4_CORE2_GEN_MIPS (an enhancement; off by default): a chain CORE2 generated for a texture the game gave no levels. Its level
+    // comes from the pixel's footprint on the screen (as a PC GPU picks it, so it follows the render scale and the view), plus the
+    // group's bias and the flat render's edge correction; the sampling itself is the game's mip routine below (written once: every
+    // call site is a copy in the compiled pipeline). A generated chain always comes with an anisotropic field of at least 1
+    // (core2_renderer.cpp), so this code is compiled only into the anisotropic variants.
+    if (ST_MIP_ANISO != 0u && g_mip_gen) {
+        // A road-group draw (tex_origin_y bit 28): a probe of the area's colour (a small level, 4 at most) times the vertex colour
+        // tells grass, whose pixels take the trees/grass group's bias (a noisy grass texture would mix both groups pixel by pixel).
+        if ((state.tex_origin_y & 0x10000000u) != 0u) {
+            const ivec4 area = sample_level(int(min(4u, g_mip_mxl)), uvs, uvt, true);
+            if (looks_like_grass((area.rgb * g_frag_rgb) >> 7)) {
+                g_mip_group = 1u;
+                g_mip_bias = float(int(state.tex_origin_y << 4) >> 20) / 16.0;
+            }
+        }
+        lod = log2(max(max(length(g_tex_dx), length(g_tex_dy)), 1.0e-6)) + g_mip_bias + g_mip_periphery;
+    } else {
+        lod = float(g_mip_k) / 16.0;
+        if (!g_mip_lcm && ST_TEX_FST == 0u) {
+            float magnitude = abs(q);
+            lod = magnitude > 0.0 ? lod - log2(magnitude) * float(1u << g_mip_l) : 1.0e9;
+        }
     }
+    ivec4 texel = sample_game_mipmapped(uvs, uvt, lod);
+    if (g_mip_tint) {  // the texture groups shown: road red, grass/trees/fences green, cars blue
+        const ivec3 tint = g_mip_group == 0u ? ivec3(255, 40, 40) : g_mip_group == 1u ? ivec3(40, 255, 40) : g_mip_group == 2u ? ivec3(60, 90, 255) : ivec3(255, 40, 255);
+        texel.rgb = (texel.rgb + tint) >> 1;
+    }
+    return texel;
+}
+
+ivec4 sample_game_mipmapped(int uvs, int uvt, float lod) {
     if (lod <= 0.0 || g_mip_mmin < 2u) {
         bool linear = g_force_linear || (lod <= 0.0 ? ST_TEX_LINEAR != 0u : (g_mip_mmin & 1u) != 0u);
         return sample_level(0, uvs, uvt, linear);
@@ -509,6 +553,11 @@ ivec4 sample_replaced() {
 
 // The texture function's colour for the fragment colour `frag` at texel coordinate (uvs, uvt) (12.4 units).
 ivec4 textured_colour(int uvs, int uvt, ivec4 frag) {
+    // A road-group generated chain (tex_origin_y bit 28): a pixel whose area looks like grass takes the trees/grass group's bias
+    // (and tint). The decision uses the area's average colour (a small generated level, up to level 4) times the vertex colour, not
+    // the pixel's own texel (a noisy grass texture would mix both groups pixel by pixel), and is made before the one sample: the
+    // mip sampling is written once in the shader (a second call doubled the pipeline compile time).
+    g_frag_rgb = frag.rgb;  // the vertex colour, for the grass probe of generated chains (sample_mipmapped)
     ivec4 texel = (PUSH_WORD & 0x00400000u) != 0u ? sample_replaced() : g_mip ? sample_mipmapped(uvs, uvt, in_q)
                   : (g_tex_scale > 1u || g_texture_from_target) ? sample_texture_scaled(uvs, uvt, int(max(g_tex_scale, 1u)))
                                                                  : sample_texture(uvs, uvt);
@@ -548,6 +597,17 @@ void main() {
         g_mip_l = (info >> 7) & 3u;
         g_mip_k = int(info << 11) >> 20;  // bits 9-20, sign extended
         g_mip_aniso = ST_MIP_ANISO;
+        g_mip_gen = ((info >> 24) & 1u) != 0u;  // GT4_CORE2_GEN_MIPS
+        g_mip_gen_single = ((info >> 25) & 1u) != 0u;  // no anisotropy asked: one sample
+        if (g_mip_gen && g_mip_gen_single) g_mip_aniso = 0u;  // the variant computes the footprint; the player asked for one sample
+        g_mip_group = (info >> 26) & 3u;
+        g_mip_tint = ((info >> 28) & 1u) != 0u;
+        g_mip_bias = float(g_mip_k) / 16.0;
+        if (g_mip_gen && (state.tex_origin_y & 0xFFFFu) != 0u) {
+            const vec2 ndc = gl_FragCoord.xy / pc.viewport_size * 2.0 - 1.0;
+            const vec2 tangent = ndc * vec2(float(state.tex_origin_y & 0xFFu), float((state.tex_origin_y >> 8) & 0xFFu)) / 64.0;
+            g_mip_periphery = 0.5 * log2(1.0 + dot(tangent, tangent));
+        }
     }
     const bool depth_from_position = (PUSH_WORD & 0x10000000u) != 0u;
 
@@ -613,7 +673,7 @@ void main() {
             // texels, only for anisotropic filtering. IN-437: with the derivatives computed for every STQ draw, the
             // pipeline specialised to TEX_FST = 0 moved some pixels of a mipmapped draw without anisotropy to
             // level 0 (hw_core2_mipmaps); they are now compiled only into anisotropic variants.
-            if (g_mip && g_mip_aniso != 0u) {
+            if (g_mip && ST_MIP_ANISO != 0u) {  // the variant's constant (a generated chain may run one sample: g_mip_aniso 0)
                 vec2 texel_coord = (in_st / q) * vec2(float(1u << state.tex_log2_w), float(1u << state.tex_log2_h));
                 g_tex_dx = dFdx(texel_coord);
                 g_tex_dy = dFdy(texel_coord);

@@ -34,6 +34,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace gt4::hw {
@@ -98,9 +99,65 @@ bool write_dump(Backend &hw, std::uint64_t index) {
   return true;
 }
 
+// PC VR near layer: near_XXXXX.ppm (colour) and nearmask_XXXXX.ppm (white where the depth differs from its top-left pixel, the
+// cleared value) of the frame's first scene pass, when GT4_CORE2_NEAR_LAYER=1 and the scene pass ran twice that frame.
+void maybe_dump_near_layer(Backend &hw) {
+  for (std::uint32_t slot = 0; slot < 5; ++slot) {
+  std::vector<std::uint32_t> colour, depth;
+  std::uint32_t width = 0, height = 0;
+  if (!hw.near_layer(slot, colour, depth, width, height) || colour.size() < std::size_t{width} * height || depth.size() < std::size_t{width} * height) continue;
+  // The cleared depth is the most common value (the layer is mostly empty).
+  std::uint32_t clearDepth = depth[0];
+  {
+    std::unordered_map<std::uint32_t, std::uint32_t> counts;
+    std::uint32_t best = 0;
+    for (std::size_t i = 0; i < std::size_t{width} * height; ++i) {
+      const std::uint32_t n = ++counts[depth[i]];
+      if (n > best) {
+        best = n;
+        clearDepth = depth[i];
+      }
+    }
+  }
+  char name[64];
+  {
+    // The raw words for the stereo check (tools: width, height, then the colour words, then the depth words).
+    std::snprintf(name, sizeof(name), "nearraw%u_%05llu.bin", slot, static_cast<unsigned long long>(g_vsyncs));
+    if (std::FILE *raw = std::fopen((g_dump_dir + "\\" + name).c_str(), "wb")) {
+      const std::uint32_t size[2] = {width, height};
+      std::fwrite(size, sizeof(size), 1, raw);
+      std::fwrite(colour.data(), 4, std::size_t{width} * height, raw);
+      std::fwrite(depth.data(), 4, std::size_t{width} * height, raw);
+      std::fclose(raw);
+    }
+  }
+  for (int kind = 0; kind < 3; ++kind) {
+    std::snprintf(name, sizeof(name), kind == 0 ? "near%u_%05llu.ppm" : kind == 1 ? "nearmask%u_%05llu.ppm" : "nearalpha%u_%05llu.ppm", slot, static_cast<unsigned long long>(g_vsyncs));
+    std::FILE *file = std::fopen((g_dump_dir + "\\" + name).c_str(), "wb");
+    if (!file) continue;
+    std::fprintf(file, "P6\n%u %u\n255\n", width, height);
+    std::vector<unsigned char> row(std::size_t{width} * 3u);
+    for (std::size_t y = 0; y < height; ++y) {
+      for (std::size_t x = 0; x < width; ++x) {
+        const std::uint32_t pixel = colour[y * width + x];
+        const bool covered = depth[y * width + x] != clearDepth;
+        const unsigned char alpha = static_cast<unsigned char>(pixel >> 24);
+        row[3 * x] = kind == 0 ? static_cast<unsigned char>(pixel & 0xFFu) : kind == 2 ? alpha : (covered ? 255 : 0);
+        row[3 * x + 1] = kind == 0 ? static_cast<unsigned char>((pixel >> 8) & 0xFFu) : kind == 2 ? alpha : (covered ? 255 : 0);
+        row[3 * x + 2] = kind == 0 ? static_cast<unsigned char>((pixel >> 16) & 0xFFu) : kind == 2 ? alpha : (covered ? 255 : 0);
+      }
+      std::fwrite(row.data(), 1, row.size(), file);
+    }
+    std::fclose(file);
+  }
+  std::fprintf(stderr, "[hw] near slot %u clear depth %u\n", slot, clearDepth);
+  }
+}
+
 void maybe_dump(Backend &hw) {
   if (g_dump_every == 0) return;
   if (g_vsyncs < g_dump_from || g_vsyncs % g_dump_every != 0) return;
+  maybe_dump_near_layer(hw);
   if (write_dump(hw, g_vsyncs)) {
     ++g_dumps;
   } else {
@@ -368,6 +425,23 @@ void maybe_profile(Backend &hw) {
   g_profile_wall = wall;
 }
 
+// PC VR dual stereo: the batches the renderer had taken at the frame's start and at its eye boundary (worker thread only).
+std::uint64_t g_batches_at_frame_start = 0, g_batches_at_boundary = 0;
+bool g_boundary_seen = false;
+std::uint64_t g_boundary_logs = 0;
+
+void eye_boundary_now(std::uint32_t eye) {
+  Backend &hw = backend();
+  if (eye >= 1) {  // the frame's stream holds `eye` near-layer scene passes (the hook's count)
+    hw.expect_near_layer(eye);
+    return;
+  }
+  hw.flush();  // every draw of the pass that just ended has been taken
+  g_batches_at_boundary = hw.render_counters().batches;
+  g_boundary_seen = true;
+  (void)eye;
+}
+
 void vsync_now(bool odd_field) {
   Backend &hw = backend();
   g_odd_field = odd_field;
@@ -383,6 +457,19 @@ void vsync_now(bool odd_field) {
   g_display_page_changed = false;
   hw.set_age_targets(!hold);
   hw.flush();
+  {
+    const std::uint64_t total = hw.render_counters().batches;
+    if (g_boundary_seen) {
+      // The marker sits between the two passes when each side holds about the same share of the frame's batches.
+      if (++g_boundary_logs <= 20 || g_boundary_logs % 600 == 0) {
+        std::fprintf(stderr, "[hw] eye marker: frame %llu: %llu batches before it, %llu after it\n",
+                     static_cast<unsigned long long>(g_vsyncs), static_cast<unsigned long long>(g_batches_at_boundary - g_batches_at_frame_start),
+                     static_cast<unsigned long long>(total - g_batches_at_boundary));
+      }
+      g_boundary_seen = false;
+    }
+    g_batches_at_frame_start = total;
+  }
   hw.next_frame();  // one guest frame per VBlank, windowed or headless (the session line's `frames`)
   if (hw.has_window() && !hold) {
     // A device with one queue has no thread to show pictures from (hw_gs_backend.cpp, present_paced): the wait is here, and holds up
@@ -440,7 +527,7 @@ void gif_reset_now() { backend().reset_gif_paths(); }
 // record that would cross the end). Waking is conditional: the EE rings the work bell after a push, which wakes the
 // worker only when it sleeps; the worker rings the progress bell only when what the EE waits for has happened (free
 // space, a VBlank done, the ring empty).
-enum class SinkRecord : std::uint16_t { Gif = 32, Privileged = 33, Vsync = 34, GsReset = 35, GifReset = 36, MtvuJob = 37, SkippedRead = 38, FlareRead = 39 };
+enum class SinkRecord : std::uint16_t { Gif = 32, Privileged = 33, Vsync = 34, GsReset = 35, GifReset = 36, MtvuJob = 37, SkippedRead = 38, FlareRead = 39, EyeBoundary = 40 };
 
 class StreamRing {
 public:
@@ -670,6 +757,7 @@ private:
             break;
           }
           case SinkRecord::Vsync: vsync_now(header.job != 0); break;
+          case SinkRecord::EyeBoundary: eye_boundary_now(static_cast<std::uint32_t>(header.job)); break;
           case SinkRecord::GsReset: gs_reset_now(); break;
           case SinkRecord::GifReset: gif_reset_now(); break;
           case SinkRecord::MtvuJob: break;  // executed above, outside the lock
@@ -918,6 +1006,14 @@ void vsync(bool odd_field) {
   add(g_transport.vsync_commands, 1);
 }
 
+void eye_boundary(std::uint32_t eye) {
+  if (!g_worker) {
+    eye_boundary_now(eye);
+    return;
+  }
+  g_worker->push(SinkRecord::EyeBoundary, 0, eye, nullptr, 0);
+}
+
 void gs_reset() {
   if (!g_worker) {
     gs_reset_now();
@@ -1073,6 +1169,7 @@ const InProcessSink &hw_in_process_sink() {
     s.read_fifo = &gt4::hw::read_fifo;
     g_deferred_table.wait_copy = &gt4::hw::wait_copy_flare_table;
     s.vsync = &gt4::hw::vsync;
+    s.eye_boundary = &gt4::hw::eye_boundary;
     s.gs_reset = &gt4::hw::gs_reset;
     s.gif_reset = &gt4::hw::gif_reset;
     s.attach_window = &gt4::hw::attach_window;

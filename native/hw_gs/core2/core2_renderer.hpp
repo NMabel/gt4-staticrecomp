@@ -120,6 +120,12 @@ public:
 
     void SetScale(std::uint32_t scale, float shift);
     std::uint32_t Scale() const;
+    // PC VR live render resolution (F2 > GRAPHICS > Render resolution, SteamVR's resolution): the internal scale changed while the
+    // game runs, between two frames. Every drawn area is stored in GS memory first; then every target is made again at the new scale
+    // with its content from GS memory (until the game draws it again it has 1x detail), and the near-layer, twin and HUD images
+    // go. The caller makes sure nothing outside CORE2 still reads its images (the presenter, the headset's copies). False on a
+    // GPU failure (the renderer is then failed, as after any other GPU failure).
+    bool Rescale(std::uint32_t scale, float shift, std::string &error);
     bool Init(const gpu::VulkanHandles &handles, std::string &error);
     bool PrepareShaders(const std::function<void(std::size_t, std::size_t)> &progress, std::string &error);  // IN-507
 
@@ -133,6 +139,14 @@ public:
     void Flush();
 
     bool ComposeFrameGpu(writeback::GpuFrame &out);
+    // PC VR near layer (GT4_CORE2_NEAR_LAYER=1, docs/VR.md): when a frame's scene pass ran twice (the extra pass is the near
+    // layer), the scene colour and depth as the first pass left them. False when the last frame had no such pair.
+    // The stream's current VBlank interval holds a near-layer scene pass after the real one (announced by the game's hook).
+    // `passes` near-layer scene passes follow the real one in the stream's next VBlank interval; the snapshots of the interval (the
+    // tail of the pass before, then one per near-layer pass) are read by index.
+    void ExpectNearLayer(std::uint32_t passes);
+    bool ReadNearLayer(std::uint32_t index, std::vector<std::uint32_t> &colour, std::vector<std::uint32_t> &depth, std::uint32_t &width,
+                       std::uint32_t &height);
     bool ReadGpuFrame(const writeback::GpuFrame &frame, std::vector<std::uint32_t> &pixels);
     void ComposeFrame(writeback::FrameOutput &out);
     void SetDisplayField(bool odd);

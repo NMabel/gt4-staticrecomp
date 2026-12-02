@@ -59,6 +59,29 @@ void Layer::note_present() {
   times_.note_present(now);
 }
 
+void Layer::set_scale(std::string scale) {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  facts_.scale = std::move(scale);
+}
+
+void Layer::set_vr(std::uint32_t eye_width, std::uint32_t eye_height, bool screen, std::uint32_t asked_width,
+                   std::uint32_t asked_height, std::uint32_t refresh_hz) {
+  const std::lock_guard<std::mutex> lock(mutex_);
+  facts_.vr = true;
+  facts_.vr_eye_width = eye_width;
+  facts_.vr_eye_height = eye_height;
+  facts_.vr_screen = screen;
+  facts_.vr_asked_width = asked_width;
+  facts_.vr_asked_height = asked_height;
+  facts_.vr_refresh_hz = refresh_hz;
+}
+
+void Layer::set_panel_sink(PanelSink sink, int font_pixels) {
+  panel_sink_ = std::move(sink);
+  sink_font_pixels_ = std::clamp(font_pixels, 12, 64);
+  sink_canvas_.reset();
+}
+
 bool Layer::memory_type(std::uint32_t bits, VkMemoryPropertyFlags wanted, std::uint32_t &chosen) const {
   VkPhysicalDeviceMemoryProperties props{};
   gt4_hwd_vkGetPhysicalDeviceMemoryProperties(physical_, &props);
@@ -327,12 +350,20 @@ bool Layer::ensure_resources(VkFormat format, VkExtent2D extent) {
     if (!create_pipeline(format)) return false;
   }
   const int pixels = font_pixels_for(extent.height);
-  if (!canvas_ || pixels != font_pixels_) {
+  bool vr = false;
+  {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    vr = facts_.vr;
+  }
+  const std::size_t line_count = kLineCount + (vr ? kVrLineCount : 0u);
+  if (!canvas_ || pixels != font_pixels_ || line_count != canvas_line_count_) {
     GlyphAtlas atlas = make_glyph_atlas(pixels);
     if (atlas.coverage.empty()) return false;
     destroy_panel_resources();
-    canvas_ = std::make_unique<Canvas>(std::move(atlas));
+    canvas_ = std::make_unique<Canvas>(std::move(atlas), line_count);
     font_pixels_ = pixels;
+    canvas_line_count_ = line_count;
+    next_text_ms_ = 0.0;  // the new panel's text at once
   }
   return image_ != VK_NULL_HANDLE || create_panel_resources();
 }
@@ -379,24 +410,48 @@ void Layer::record(VkCommandBuffer cmd, std::uint32_t slot, VkImage target_image
   const double now = now_ms();
   const auto record_start = std::chrono::steady_clock::now();
   const bool text_due = now >= next_text_ms_;
-  SessionFacts facts = facts_;
-  facts.output_width = extent.width;
-  facts.output_height = extent.height;
+  SessionFacts facts;
   FrameWindow frames;
   SystemReading reading;
   {
     const std::lock_guard<std::mutex> lock(mutex_);
-    times_.recent_intervals(intervals_, static_cast<std::size_t>(canvas_->graph_width()));
+    facts = facts_;
+    const int graph_columns = std::max(canvas_->graph_width(), sink_canvas_ ? sink_canvas_->graph_width() : 0);
+    times_.recent_intervals(intervals_, static_cast<std::size_t>(graph_columns));
     if (text_due) {
       frames = times_.window(now);
       reading = reading_;
     }
   }
+  facts.output_width = extent.width;
+  facts.output_height = extent.height;
   if (text_due) {
-    canvas_->draw_text(hud_lines(facts, frames, reading));
+    last_lines_ = hud_lines(facts, frames, reading);
+    canvas_->draw_text(last_lines_);
     next_text_ms_ = now + kTextPeriodMs;
   }
   canvas_->draw_graph(intervals_);
+
+  // PC VR: the headset's copy, at its own text height, about 20 times a second.
+  if (panel_sink_ && now >= next_sink_ms_) {
+    const std::size_t line_count = kLineCount + (facts.vr ? kVrLineCount : 0u);
+    bool fresh = false;
+    if (!sink_canvas_ || line_count != sink_line_count_) {
+      GlyphAtlas atlas = make_glyph_atlas(sink_font_pixels_);
+      if (!atlas.coverage.empty()) {
+        sink_canvas_ = std::make_unique<Canvas>(std::move(atlas), line_count);
+        sink_line_count_ = line_count;
+        fresh = true;
+      }
+    }
+    if (sink_canvas_) {
+      if (text_due || fresh) sink_canvas_->draw_text(last_lines_);
+      sink_canvas_->draw_graph(intervals_);
+      panel_sink_(sink_canvas_->pixels().data(), static_cast<std::uint32_t>(sink_canvas_->width()),
+                  static_cast<std::uint32_t>(sink_canvas_->height()));
+    }
+    next_sink_ms_ = now + 50.0;
+  }
 
   // Only the rows that changed go to the image. The first time, all of them.
   const std::uint32_t width = static_cast<std::uint32_t>(canvas_->width());

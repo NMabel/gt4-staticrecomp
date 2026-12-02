@@ -58,6 +58,8 @@ OVERLAY_HOOK = 'gt4::display_aspect::before_overlay_ortho_call'
 OVERLAY_END_HOOK = 'gt4::display_aspect::after_overlay_draw'
 TEXT_X_HOOK = 'gt4::display_aspect::overlay_text_scale_x'
 TEXT_Y_HOOK = 'gt4::display_aspect::overlay_text_scale_y'
+VR_PROJECTION_HOOK = 'gt4::vr_camera::before_scene_projection_multiply'
+VR_VIEW_HOOK = 'gt4::vr_camera::before_scene_draw'
 
 
 @dataclasses.dataclass(frozen=True)
@@ -263,6 +265,17 @@ TARGETS = {
         Unit('unit_009B.cpp', '38fa8fdeaa4795c5c4d705a58b21aabacd10ddc1d1e55f71fccd2c4b42d0d8c4', (
             CallSite(OVERLAY_HOOK, 0x0036D4D0, 0x0036D4D8, 0x005A2600,
                      call_line(0x0036D4D8, 'c.f[16] = c.f[12];', 'unit_0128', 135, 0x005A2600)),)),
+        # PC VR (docs/VR.md): the race scene pass 0x001EB0F8. After the camera manager's applyProjection the PGL current
+        # matrix (VU0 vf28..vf31, one column each) is the projection P; jal 0x005A41A0 (multMatrix) at 0x001EB1F8, delay slot
+        # addu a0,a0,s1. After applyModelview it is the view matrix V; jal 0x0029E038 (the scene draw) at 0x001EB234, delay
+        # slot daddu a0,s4,zero. s3 (r19) is the camera manager at both. The hash is TASK-166's unit_003A of an independent
+        # rebuild (docs/REBUILD.md); the project's own pin replaces it when the owner regenerates.
+        Unit('unit_003A.cpp', '12d0df9ccb3572566667a9521dac02b64a6a95c2f65aabad79a187f0a8912457', (
+            CallSite(VR_PROJECTION_HOOK, 0x001EB1F8, 0x001EB200, 0x005A41A0,
+                     call_line(0x001EB200, 'set32(c.r[4], c.r[4].w[0] + c.r[17].w[0]);', 'unit_0129', 5, 0x005A41A0)),
+            CallSite(VR_VIEW_HOOK, 0x001EB234, 0x001EB23C, 0x0029E038,
+                     call_line(0x001EB23C, 'c.r[4].d[0] = c.r[20].d[0] + 0ull;', 'unit_0067', 338, 0x0029E038)),
+        )),
     ),
 }
 

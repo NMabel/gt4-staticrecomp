@@ -10,6 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <memory>
 #include <string>
 #include <vector>
@@ -17,6 +18,13 @@
 namespace hwgs::gpu {
 
 // Vulkan handles owned by the caller (the HWR backend). Passed as void* to keep this header Vulkan-free.
+// The graphics queue is shared by CORE2, which submits from its own GPU thread with GT4_CORE2_THREADED=1, and the backend's
+// presentation submits: Vulkan wants one thread at a time on a queue, so both submit under this lock.
+inline std::mutex &GraphicsQueueMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
 struct VulkanHandles {
     void *instance = nullptr;
     void *physical = nullptr;
