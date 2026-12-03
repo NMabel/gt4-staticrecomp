@@ -2194,6 +2194,18 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     // GPU draws twice. The twins are the right eye, taken with the left one before the brightening draw.
     bool singlePass_ = false;       // this frame is single-pass stereo
     bool singlePassDrawing_ = false;  // between the announcement and the eyes' snapshots: scene draws get a right-eye twin
+    // The race's backdrop (the sky dome, the clouds, the distant scenery: the race object's "sky and background" switch) is drawn in
+    // a pass of its own, with depths on another scale than the course's: between the scene's clear (a whole-screen untextured fill,
+    // depth test ALWAYS, depth and colour written) and a whole-screen fill that writes depth 0 only (FBMSK all ones), then the course.
+    // Seen in every race frame of five traced runs (2026-12-03: clear, 2-5 backdrop draws, depth reset). Read as course depths its
+    // words put the sky 0.4 - 18 m away: the right eye moved it near while the course hundreds of metres away hid it, the backdrop
+    // a flat cut-out floating in front of the world (owner's headset, 2026-12-03). It is infinitely far: its twins are not moved by
+    // their depth (DrawTwin).
+    bool backdropDrawing_ = false;
+    ImageId backdropTarget_ = kNoImage;
+    std::uint32_t backdropDraws_ = 0;                 // draws since the clear (a cap ends the pass if its depth reset never comes)
+    static constexpr std::uint32_t kMaxBackdropDraws = 64;
+    std::uint64_t backdropFrames_ = 0, backdropCapped_ = 0;  // diagnostics
     struct Twin {
         ImageId source = kNoImage, twin = kNoImage;
         std::uint32_t width = 0, height = 0;
@@ -2254,7 +2266,9 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         const float pxAtMax = tuning::sps_px_at_zmax.load(std::memory_order_relaxed);
         // Only batches with a depth target have scene depths; the rest (the sky, fills, full-screen effects) are infinitely far:
         // no move, and the twin draws the same vertex and primitive lists (no copy).
-        const bool moves = depthTarget && pxAtMax > 0.0f && draw.zMax != 0;
+        // The race's backdrop pass too: its depth words are on its own scale (backdropDrawing_), and it is infinitely far.
+        const bool backdrop = backdropDrawing_ && frameTarget.image == backdropTarget_;
+        const bool moves = depthTarget && pxAtMax > 0.0f && draw.zMax != 0 && !backdrop;
         if (moves) {
             twinVertices_ = *draw.vertices;
             twinDraws_ = *draw.draws;
@@ -5168,6 +5182,36 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
                 sceneCopyPending_ = false;
                 TakeHudSnapshot(*frameTarget);
             }
+        }
+        // The race's backdrop pass (backdropDrawing_), in the scene's 32-bit 640-wide target of a single-pass stereo frame: from the
+        // clear to the depth reset. The two fills themselves draw depth 0 and colours no depth moves, so either flag is right for them.
+        if (singlePassDrawing_ && frameTarget->view.psm == Psm::Ct32 && frameTarget->view.bufferWidth == 10 && depthTarget) {
+            namespace gf = gpu::gpufield;
+            const auto &f = t.state.fields;
+            const bool wholeTarget = t.rect.x0 <= 0 && t.rect.y0 <= 0 && t.rect.x1 >= 639 && t.rect.y1 >= 447;
+            const bool depthFill = wholeTarget && !t.hasTexture && f[gf::Ztest] != 0 && f[gf::Ztst] == 1u && f[gf::Zmsk] == 0;
+            if (depthFill && f[gf::Fbmsk] == 0u) {
+                backdropDrawing_ = true;  // the scene's clear: the backdrop follows
+                backdropTarget_ = frameTarget->image;
+                backdropDraws_ = 0;
+                if (++backdropFrames_ <= 3) {
+                    std::fprintf(stderr, "[hw] single-pass stereo: race backdrop pass found (vblank %llu); drawn into the right eye unmoved\n",
+                                 static_cast<unsigned long long>(vblanks_));
+                }
+            } else if (backdropDrawing_ && frameTarget->image == backdropTarget_) {
+                if (depthFill && f[gf::Fbmsk] == 0xFFFFFFFFu) {
+                    backdropDrawing_ = false;  // the depth reset: the course follows
+                } else if (++backdropDraws_ > kMaxBackdropDraws) {
+                    backdropDrawing_ = false;  // no depth reset: not a backdrop pass after all (the rest of the frame moves as before)
+                    if (++backdropCapped_ <= 3) {
+                        std::fprintf(stderr, "[hw] single-pass stereo: a scene clear without the backdrop's depth reset within %u draws "
+                                             "(vblank %llu); its first draws had no stereo move\n",
+                                     kMaxBackdropDraws, static_cast<unsigned long long>(vblanks_));
+                    }
+                }
+            }
+        } else if (!singlePassDrawing_) {
+            backdropDrawing_ = false;
         }
         std::string error;
         bool drawn = false;

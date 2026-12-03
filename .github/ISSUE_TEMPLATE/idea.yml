@@ -1,0 +1,11 @@
+name: Idea or improvement
+description: Suggest something new for GT4Recomp VR.
+labels: [idea]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your idea
+      description: What would you like, and why?
+    validations:
+      required: true
