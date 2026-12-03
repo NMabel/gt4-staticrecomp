@@ -1,0 +1,42 @@
+name: Test feedback
+description: Tell us how GT4Recomp VR runs on your headset and PC, good or bad.
+labels: [feedback]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Short reports are welcome: "works on my headset", "the menu is too close". Only one headset has been tested
+        so far, so every other setup helps.
+  - type: input
+    id: headset
+    attributes:
+      label: Headset and connection
+      placeholder: Valve Index, SteamVR
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Add-on and GT4Recomp versions
+      placeholder: add-on 0.1.0, GT4Recomp 1.3.0-rc16
+  - type: dropdown
+    id: overall
+    attributes:
+      label: Overall
+      options:
+        - Works well
+        - Works, with some problems
+        - Does not work
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Anything you noticed, good or bad.

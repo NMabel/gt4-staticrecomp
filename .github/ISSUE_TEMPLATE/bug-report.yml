@@ -1,0 +1,54 @@
+name: Bug report
+description: Something in GT4Recomp VR does not work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Everything about GT4Recomp VR is reported here, never to GT4Recomp: its developer is
+        not involved in this add-on. Fixes are not guaranteed (see the README), but every report helps.
+  - type: input
+    id: headset
+    attributes:
+      label: Headset and connection
+      description: The headset, and how it connects (cable, SteamVR, Virtual Desktop, ...).
+      placeholder: Valve Index, SteamVR
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: Graphics card
+      placeholder: NVIDIA GeForce RTX 4060
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Add-on and GT4Recomp versions
+      placeholder: add-on 0.1.0, GT4Recomp 1.3.0-rc16
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what happened, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: game.log
+      description: |
+        Attach the newest game.log from GT4Recomp's data\sessions folder (drag the file here).
+        Look through it first: logs contain folder paths, which can include your Windows user name.
+  - type: dropdown
+    id: ai
+    attributes:
+      label: Was this report written with an AI assistant?
+      options:
+        - "No"
+        - "Yes"
+    validations:
+      required: true
