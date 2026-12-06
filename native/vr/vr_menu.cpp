@@ -106,12 +106,13 @@ std::vector<int> Menu::visible() const {
   }
   out.push_back(kSectionGraphics);
   if (expanded_[1]) {
-    for (int r = static_cast<int>(Row::render_scale); r <= static_cast<int>(Row::window_fill); ++r) out.push_back(r);
+    for (int r = static_cast<int>(Row::render_scale); r <= static_cast<int>(Row::window_hud); ++r) out.push_back(r);
   }
   out.push_back(kSectionOptimizations);
   if (expanded_[2]) {
     out.push_back(static_cast<int>(Row::eye_render));
     out.push_back(static_cast<int>(Row::pacing));
+    out.push_back(static_cast<int>(Row::window_rate));
     out.push_back(static_cast<int>(Row::gs_thread));
   }
   out.push_back(kSectionShake);
@@ -149,6 +150,7 @@ bool Menu::step(int direction) {
       values_.stereo = kStereoChoices[(now + direction + kStereoChoiceCount) % kStereoChoiceCount];
       break;
     }
+    case Row::all_cameras: values_.all_cameras_3d = !values_.all_cameras_3d; break;
     case Row::world_scale:
       values_.world_scale = stepped(values_.world_scale, 0.05f, direction, Settings::kWorldScaleMin, Settings::kWorldScaleMax);
       break;
@@ -173,23 +175,28 @@ bool Menu::step(int direction) {
     case Row::aniso: values_.aniso_choice = std::clamp(values_.aniso_choice + direction, 0, kAnisoChoiceCount - 1); break;
     case Row::clear_windows: values_.clear_windows = !values_.clear_windows; break;
     case Row::window_fill: values_.window_fill = !values_.window_fill; break;
-    case Row::eye_render: {
-      // In the menu's order (kEyeRenderChoices, wrapping); a mode not in the list steps as if it were the first.
-      int now = 0;
-      for (int i = 0; i < kEyeRenderChoiceCount; ++i) if (kEyeRenderChoices[i] == values_.eye_render) now = i;
-      values_.eye_render = kEyeRenderChoices[(now + direction + kEyeRenderChoiceCount) % kEyeRenderChoiceCount];
+    case Row::window_hud:
+      values_.window_hud = values_.window_hud == WindowHud::fit ? (direction > 0 ? WindowHud::headset : WindowHud::game)
+                           : values_.window_hud == WindowHud::headset ? (direction > 0 ? WindowHud::game : WindowHud::fit)
+                                                                       : (direction > 0 ? WindowHud::fit : WindowHud::headset);
       break;
-    }
+    case Row::eye_render: break;  // shown only: the other modes are heavy and a switch while racing could stall the headset (vr.ini GT4_VR_EYE_RENDER)
     case Row::hud_mode:
       values_.hud = values_.hud == HudMode::quad ? (direction > 0 ? HudMode::picture : HudMode::off)
                     : values_.hud == HudMode::picture ? (direction > 0 ? HudMode::off : HudMode::quad)
                                                       : (direction > 0 ? HudMode::quad : HudMode::picture);
       break;
     case Row::hud_distance: values_.hud_distance_m = stepped(values_.hud_distance_m, 0.05f, direction, 0.3f, 5.0f); break;
-    case Row::hud_size: values_.hud_size = stepped(values_.hud_size, 0.05f, direction, 0.1f, 1.5f); break;
+    case Row::hud_width: values_.hud_width_m = stepped(values_.hud_width_m, 0.05f, direction, 0.3f, 4.0f); break;
     case Row::hud_x: values_.hud_x_m = stepped(values_.hud_x_m, 0.01f, direction, -1.0f, 1.0f); break;
     case Row::hud_y: values_.hud_y_m = stepped(values_.hud_y_m, 0.01f, direction, -1.0f, 1.0f); break;
-    case Row::pacing: values_.pacing = values_.pacing == Pacing::game ? Pacing::refresh : Pacing::game; break;
+    case Row::pacing: break;  // shown only: the game's pace is the supported one (vr.ini GT4_VR_PACING)
+    case Row::window_rate:
+      // Order: 30 Hz, Every game frame, Off.
+      values_.window = values_.window == WindowRate::half ? (direction > 0 ? WindowRate::game : WindowRate::off)
+                       : values_.window == WindowRate::game ? (direction > 0 ? WindowRate::off : WindowRate::half)
+                                                            : (direction > 0 ? WindowRate::half : WindowRate::game);
+      break;
     case Row::gs_thread: values_.gs_thread = !values_.gs_thread; break;
     case Row::shake_on: values_.shake = !values_.shake; break;
     case Row::shake_preset: {
@@ -216,13 +223,13 @@ bool Menu::step(int direction) {
   }
   return before.distance_m != values_.distance_m || before.width_m != values_.width_m ||
          before.height_m != values_.height_m || before.curve != values_.curve ||
-         before.aspect_choice != values_.aspect_choice || before.stereo != values_.stereo ||
-         before.world_scale != values_.world_scale || before.render_scale != values_.render_scale || before.pacing != values_.pacing || before.hud != values_.hud ||
-         before.hud_distance_m != values_.hud_distance_m || before.hud_size != values_.hud_size || before.hud_x_m != values_.hud_x_m ||
+         before.aspect_choice != values_.aspect_choice || before.stereo != values_.stereo || before.all_cameras_3d != values_.all_cameras_3d ||
+         before.world_scale != values_.world_scale || before.render_scale != values_.render_scale || before.pacing != values_.pacing || before.window != values_.window || before.hud != values_.hud ||
+         before.hud_distance_m != values_.hud_distance_m || before.hud_width_m != values_.hud_width_m || before.hud_x_m != values_.hud_x_m ||
          before.hud_y_m != values_.hud_y_m || before.pose_lead_ms != values_.pose_lead_ms || before.gen_mips != values_.gen_mips ||
          before.mip_bias[0] != values_.mip_bias[0] || before.mip_bias[1] != values_.mip_bias[1] ||
          before.mip_bias[2] != values_.mip_bias[2] || before.groups_tint != values_.groups_tint ||
-         before.aniso_choice != values_.aniso_choice || before.clear_windows != values_.clear_windows || before.window_fill != values_.window_fill || before.eye_render != values_.eye_render ||
+         before.aniso_choice != values_.aniso_choice || before.clear_windows != values_.clear_windows || before.window_fill != values_.window_fill || before.window_hud != values_.window_hud || before.eye_render != values_.eye_render ||
          before.gs_thread != values_.gs_thread || before.shake != values_.shake ||
          before.shake_head != values_.shake_head || before.shake_sway != values_.shake_sway ||
          before.shake_engine != values_.shake_engine || before.shake_bumps != values_.shake_bumps ||
@@ -284,9 +291,10 @@ Change Menu::vblank(std::uint16_t pressed) {
   if (direction != 0 && step(direction)) {
     const Row row = static_cast<Row>(entry);
     if (row == Row::stereo) return Change::stereo;
-    if (row >= Row::gen_mips && row <= Row::window_fill) return Change::graphics;
+    if (row >= Row::gen_mips && row <= Row::window_hud) return Change::graphics;
     if (row == Row::eye_render) return Change::eye_render;
     if (row == Row::pacing) return Change::pacing;
+    if (row == Row::window_rate) return Change::window;
     if (row >= Row::shake_on && row <= Row::shake_cabin) return Change::shake;
     if (row >= Row::hud_mode && row <= Row::hud_y) return Change::hud;
     if (row == Row::gs_thread) return Change::graphics;
@@ -311,6 +319,7 @@ std::vector<std::string> Menu::lines() const {
                        : values_.stereo == Stereo::depth ? "Depth (old, one render rebuilt in 3D)"
                                                          : "Stereo 3D (eye rendering in OPTIMIZATIONS)";
   out.push_back(std::string("Cockpit stereo:  ") + stereo);
+  out.push_back(std::string("Other race cameras:  ") + (values_.all_cameras_3d ? "3D, head-tracked (as the cockpit)" : "2D screen"));
   out.push_back(format("World scale:  %.0f %%  (100 = life size, less = a smaller world)", values_.world_scale * 100.0f));
   out.push_back(values_.pose_lead_ms == Settings::kPoseLeadAuto ? std::string("Head pose lead:  Auto (the measured picture delay)")
                 : values_.pose_lead_ms == 0 ? std::string("Head pose lead:  Off (the cockpit swims behind the head)")
@@ -321,7 +330,7 @@ std::vector<std::string> Menu::lines() const {
                                          : values_.hud == HudMode::picture ? "In the picture (as the game draws it)"
                                                                            : "Off (no HUD)"));
   out.push_back(format("HUD distance:  %.2f m", values_.hud_distance_m));
-  out.push_back(format("HUD size:  %.0f %%", values_.hud_size * 100.0f));
+  out.push_back(format("HUD width:  %.2f m", values_.hud_width_m));
   out.push_back(format("HUD horizontal:  %+.0f cm", values_.hud_x_m * 100.0f));
   out.push_back(format("HUD vertical:  %+.0f cm", values_.hud_y_m * 100.0f));
   {
@@ -335,7 +344,13 @@ std::vector<std::string> Menu::lines() const {
     std::uint32_t wanted = render_multiplier_at(values_, 100);
     if (values_.render_too_heavy != 0 && wanted >= values_.render_too_heavy) wanted = std::max(values_.render_too_heavy, 2u) - 1u;
     const std::uint32_t shown = now != 0 ? now : wanted;
-    const char *label = values_.render_live ? "Resolution (SteamVR)" : "Resolution (SteamVR, at start)";
+    char label[64];
+    if (values_.render_cap != 0) {
+      std::snprintf(label, sizeof label, values_.render_live ? "Resolution (SteamVR, up to %ux)" : "Resolution (SteamVR, up to %ux, at start)",
+                    values_.render_cap);
+    } else {
+      std::snprintf(label, sizeof label, "%s", values_.render_live ? "Resolution (SteamVR)" : "Resolution (SteamVR, at start)");
+    }
     char text[160];
     if (shown == 0) {
       std::snprintf(text, sizeof text, "%s:  waiting for the headset's size", label);
@@ -366,15 +381,23 @@ std::vector<std::string> Menu::lines() const {
                                                          : format("Anisotropic filtering:  %.0fx", static_cast<float>(kAnisoChoices[values_.aniso_choice])));
   out.push_back(std::string("Car windows:  ") + (values_.clear_windows ? "Clear (the glass is left out in the cockpit)" : "As the game (tinted glass stays)"));
   out.push_back(std::string("Game window:  ") + (values_.window_fill ? "Fill the width (cut top and bottom)" : "Fit the height (bars at the sides)"));
+  out.push_back(std::string("Window HUD:  ") + (values_.window_hud == WindowHud::fit       ? "Fit the window (whole, its own shape)"
+                                                : values_.window_hud == WindowHud::headset ? "As in the headset (the panel)"
+                                                                                           : "As the game drew it"));
   const EyeRender eyes = values_.eye_render;
   out.push_back(std::string("Eye rendering (dual):  ") +
                 (eyes == EyeRender::single_pass      ? "Single-pass stereo (recommended)"
                  : eyes == EyeRender::alternate      ? "Alternate eyes (each eye 30 Hz)"
                  : eyes == EyeRender::full           ? "Full (two renders, slowest)"
                  : eyes == EyeRender::left_from_game ? "Left from game (old)"
-                                                     : "Cars only (old, cockpit doubles)"));
+                                                     : "Cars only (old, cockpit doubles)") +
+                "   [vr.ini: GT4_VR_EYE_RENDER]");
   out.push_back(std::string("Headset pacing:  ") + (values_.pacing == Pacing::game ? "Follow the game (SteamVR throttles, recommended)"
-                                                                                  : "Every refresh (re-shows the last picture)"));
+                                                                                  : "Every refresh (re-shows the last picture)") +
+                "   [vr.ini: GT4_VR_PACING]");
+  out.push_back(std::string("Desktop window:  ") + (values_.window == WindowRate::game   ? "Every game frame (smooth, to record)"
+                                                    : values_.window == WindowRate::half ? "30 Hz (lighter, recommended)"
+                                                                                         : "Off (still picture; F2 menu stays visible)"));
   out.push_back(std::string("GS GPU thread (experimental):  ") + (values_.gs_thread ? "On" : "Off (as the launcher)"));
   out.push_back(std::string("Head shake:  ") + (values_.shake ? "On" : "Off (the car's motion is not shown in the view)"));
   {

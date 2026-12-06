@@ -43,7 +43,8 @@ Each add-on is built for one exact GT4Recomp version and refuses to start on any
 
 I chose **Gran Turismo 4 Spec II** because it features a **cockpit camera**, which the original Gran Turismo 4 does
 not have. The VR works on top of two extra cameras that Spec II provides, the cockpit camera among them, and on the
-bonnet and roof cameras as well. In those views the camera follows your head and you see the race in stereoscopic 3D.
+bonnet and roof cameras as well. Every race camera now shows in stereoscopic 3D and follows your head, the chase
+cameras too.
 
 The original Gran Turismo 4 (v2.00) still runs normally in GT4Recomp, without VR.
 
@@ -78,9 +79,12 @@ updates itself to another version, the add-on stops with a message until an add-
 
 ## Getting the VR view
 
-When a race starts, **cycle through the cameras** with the game's change-view button until you get the stereoscopic
-view (cockpit, bonnet or roof). The other cameras, the menus and the replays are shown on a large flat screen in
-front of you.
+Every race camera now shows in stereoscopic 3D and follows your head: the cockpit, bonnet and roof cameras, and the
+chase cameras too. Only the menus, replays and pre-race scenes stay on a large flat screen in front of you. To put
+the chase cameras back on the 2D screen, use the F2 menu row "Other race cameras" or set `GT4_VR_ALL_CAMERAS_3D=0`
+in `vr.ini`.
+
+The race HUD and the rear-view mirror are shown on a panel in the car, as the game draws them.
 
 ## Controls
 
@@ -91,6 +95,18 @@ front of you.
 
 Stereoscopic 3D with single-pass stereo is the default (F2, OPTIMIZATIONS section). Your VR settings are saved in
 `user\config\vr.ini`, or in `%APPDATA%\GT4Recomp\config\vr.ini` for an installed GT4Recomp.
+
+## Settings in vr.ini
+
+Close the game before editing `vr.ini` (the file the F2 menu saves to, see above for where it is).
+
+| Key | Default | What it does |
+| :-- | :-- | :-- |
+| `GT4_VR_RESOLUTION` | `3` | Largest render resolution multiplier per eye (1 to 8, or `match` to follow SteamVR's resolution setting live). The F2 menu never goes above this value. |
+| `GT4_VR_ALL_CAMERAS_3D` | `1` | `1`: every race camera in 3D; `0`: only the in-car cameras. |
+| `GT4_VR_GS_THREAD` | `launcher` | CoreGS records its GPU work on its own thread: `launcher` follows the launcher's setting, `on` or `off` decides here. |
+| `GT4_VR_EYE_RENDER` | `single_pass` | Stereo drawing mode: `single_pass` (recommended), `alternate` or `full`. `alternate` and `full` are heavy and can stall the headset; use a lower `GT4_VR_RESOLUTION` (2) with them. Shown in the F2 menu but only changeable here; restart the game after editing. |
+| `GT4_VR_PACING` | `game` | Headset frame pacing: `game` (recommended) or `refresh`. Shown in the F2 menu but only changeable here. |
 
 ## Troubleshooting
 
@@ -125,7 +141,8 @@ before `Play Spec II in VR.cmd`, and make sure it is set as the default OpenXR r
 <details>
 <summary><b>The race is on a flat screen, not in 3D</b></summary>
 
-Cycle through the cameras with the change-view button until you reach the cockpit, bonnet or roof view.
+Every race camera should be in 3D. Menus, replays and pre-race scenes stay on the flat screen. If the chase cameras
+are on the 2D screen, check the F2 menu row "Other race cameras" and `GT4_VR_ALL_CAMERAS_3D` in `vr.ini`.
 </details>
 
 <details>

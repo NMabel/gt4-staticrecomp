@@ -31,9 +31,9 @@ Change press(Menu &menu, std::uint16_t button) {
 // below walk the rows as before.
 void open_all(Menu &m) {
   press(m, kRight);                                   // VR title (entry 0): open
-  for (int i = 0; i < 12; ++i) press(m, kDown);       // the GRAPHICS title: after VR's title, its 10 rows and the HUD title
+  for (int i = 0; i < 13; ++i) press(m, kDown);       // the GRAPHICS title: after VR's title, its 11 rows and the HUD title
   press(m, kRight);                                   // open
-  for (int i = 0; i < 11; ++i) press(m, kUp);         // back to entry 1, Screen distance
+  for (int i = 0; i < 12; ++i) press(m, kUp);         // back to entry 1, Screen distance
 }
 
 }  // namespace
@@ -84,6 +84,15 @@ int main() {
   check(press(shapes, kRight) == Change::stereo && shapes.values().stereo == gt4::vr::Stereo::off, "stereo dual wraps to off");
   check(press(shapes, kRight) == Change::stereo && shapes.values().stereo == gt4::vr::Stereo::mono, "off -> mono");
   check(press(shapes, kRight) == Change::stereo && shapes.values().stereo == gt4::vr::Stereo::dual, "mono -> dual (depth is no longer offered)");
+  // Other race cameras: 3D (head-tracked, as the cockpit) by default; one press makes them the 2D screen, another brings 3D back.
+  press(shapes, kDown);
+  check(shapes.values().all_cameras_3d &&
+            shapes.lines()[static_cast<std::size_t>(shapes.selected_line())] == "Other race cameras:  3D, head-tracked (as the cockpit)",
+        "every race camera is 3D by default");
+  check(press(shapes, kRight) == Change::layout && !shapes.values().all_cameras_3d &&
+            shapes.lines()[static_cast<std::size_t>(shapes.selected_line())] == "Other race cameras:  2D screen",
+        "the other race cameras can be the 2D screen");
+  check(press(shapes, kLeft) == Change::layout && shapes.values().all_cameras_3d, "and 3D again");
   press(shapes, kDown);
   check(press(shapes, kLeft) == Change::layout && std::fabs(shapes.values().world_scale - 1.15f) < 1e-4f, "the world scale starts at 120 % and steps by 5 %");
   for (int i = 0; i < 20; ++i) press(shapes, kLeft);
@@ -192,6 +201,14 @@ int main() {
   check(!flat.values().window_fill && flat.lines()[static_cast<std::size_t>(flat.selected_line())].rfind("Game window:  Fit the height", 0) == 0,
         "the game window fits the VR picture's height by default");
   check(press(flat, kRight) == Change::graphics && flat.values().window_fill, "the game window can fill its width");
+  press(flat, kDown);
+  check(flat.values().window_hud == gt4::vr::WindowHud::fit &&
+            flat.lines()[static_cast<std::size_t>(flat.selected_line())].rfind("Window HUD:  Fit the window", 0) == 0,
+        "the game window fits the whole HUD in by default");
+  check(press(flat, kRight) == Change::graphics && flat.values().window_hud == gt4::vr::WindowHud::headset, "fit -> as in the headset");
+  check(press(flat, kRight) == Change::graphics && flat.values().window_hud == gt4::vr::WindowHud::game, "-> as the game drew it");
+  check(press(flat, kRight) == Change::graphics && flat.values().window_hud == gt4::vr::WindowHud::fit, "-> fit again");
+  check(press(flat, kLeft) == Change::graphics && flat.values().window_hud == gt4::vr::WindowHud::game, "and back");
   press(flat, kDown);  // the OPTIMIZATIONS title (closed)
   press(flat, kDown);  // the CAMERA SHAKE title (closed)
   press(flat, kDown);
@@ -204,7 +221,7 @@ int main() {
     fresh.open();
     fresh.vblank(0);
     check(fresh.lines().size() == 6, "the menu opens small: five section titles and Close");
-    check(press(fresh, kRight) == Change::layout_menu && fresh.lines().size() == 6 + 10, "Right on VR opens its 10 rows");
+    check(press(fresh, kRight) == Change::layout_menu && fresh.lines().size() == 6 + 11, "Right on VR opens its 11 rows");
     check(press(fresh, kLeft) == Change::layout_menu && fresh.lines().size() == 6, "Left on VR closes it");
     // HUD: the second title; its rows place the panel in the car, and report Change::hud.
     press(fresh, kDown);
@@ -216,38 +233,55 @@ int main() {
     check(press(fresh, kRight) == Change::hud && fresh.values().hud == gt4::vr::HudMode::off, "then off");
     check(press(fresh, kRight) == Change::hud && fresh.values().hud == gt4::vr::HudMode::quad, "and back to the panel");
     press(fresh, kDown);
-    check(press(fresh, kRight) == Change::hud && std::fabs(fresh.values().hud_distance_m - 1.05f) < 1e-4f, "the distance steps by 5 cm");
+    check(press(fresh, kRight) == Change::hud && std::fabs(fresh.values().hud_distance_m - 1.35f) < 1e-4f, "the distance steps by 5 cm");
     press(fresh, kDown);
-    check(press(fresh, kLeft) == Change::hud && std::fabs(fresh.values().hud_size - 0.5f) < 1e-4f, "the size steps by 5 %");
+    check(press(fresh, kLeft) == Change::hud && std::fabs(fresh.values().hud_width_m - 1.45f) < 1e-4f &&
+              fresh.lines()[static_cast<std::size_t>(fresh.selected_line())] == "HUD width:  1.45 m", "the width steps by 5 cm");
     press(fresh, kDown);
     check(press(fresh, kRight) == Change::hud && std::fabs(fresh.values().hud_x_m - 0.01f) < 1e-4f &&
               fresh.lines()[static_cast<std::size_t>(fresh.selected_line())] == "HUD horizontal:  +1 cm", "the horizontal move steps by 1 cm");
     press(fresh, kDown);
-    check(press(fresh, kLeft) == Change::hud && std::fabs(fresh.values().hud_y_m + 0.01f) < 1e-4f, "the vertical move steps by 1 cm");
+    check(press(fresh, kLeft) == Change::hud && std::fabs(fresh.values().hud_y_m + 0.13f) < 1e-4f, "the vertical move steps by 1 cm");
     for (int i = 0; i < 5; ++i) press(fresh, kUp);
     check(press(fresh, kLeft) == Change::layout_menu && fresh.lines().size() == 6, "Left on HUD closes it");
     // OPTIMIZATIONS: one row, the eye rendering, which walks full -> left from game -> alternate -> cars only and reports its change.
     press(fresh, kDown);
     press(fresh, kDown);
     check(fresh.lines()[static_cast<std::size_t>(fresh.selected_line())] == "# +  OPTIMIZATIONS", "the fourth title is OPTIMIZATIONS");
-    check(press(fresh, kRight) == Change::layout_menu && fresh.lines().size() == 9, "Right on OPTIMIZATIONS opens its rows");
+    check(press(fresh, kRight) == Change::layout_menu && fresh.lines().size() == 10, "Right on OPTIMIZATIONS opens its rows");
     press(fresh, kDown);
     check(fresh.values().eye_render == gt4::vr::EyeRender::single_pass, "the eye rendering starts at single-pass stereo");
     check(fresh.lines()[static_cast<std::size_t>(fresh.selected_line())].find("Single-pass stereo (recommended)") != std::string::npos, "single pass is the recommended one");
-    check(press(fresh, kRight) == Change::eye_render && fresh.values().eye_render == gt4::vr::EyeRender::alternate, "single pass -> alternate");
-    check(fresh.lines()[static_cast<std::size_t>(fresh.selected_line())].find("Alternate eyes") != std::string::npos, "the row names alternate eyes");
-    check(press(fresh, kRight) == Change::eye_render && fresh.values().eye_render == gt4::vr::EyeRender::full, "alternate -> full");
-    check(press(fresh, kRight) == Change::eye_render && fresh.values().eye_render == gt4::vr::EyeRender::single_pass, "full wraps to single pass");
-    check(press(fresh, kLeft) == Change::eye_render && fresh.values().eye_render == gt4::vr::EyeRender::full, "and back");
+    // Shown only: the heavy modes are chosen in vr.ini (GT4_VR_EYE_RENDER), never live from the menu.
+    check(press(fresh, kRight) == Change::none && fresh.values().eye_render == gt4::vr::EyeRender::single_pass, "Right leaves the eye rendering alone");
+    check(press(fresh, kLeft) == Change::none && fresh.values().eye_render == gt4::vr::EyeRender::single_pass, "and so does Left");
+    check(fresh.lines()[static_cast<std::size_t>(fresh.selected_line())].find("GT4_VR_EYE_RENDER") != std::string::npos, "the row says where to change it");
+    {
+      Values heavy;
+      heavy.eye_render = gt4::vr::EyeRender::full;
+      Menu from_ini(heavy);
+      check(from_ini.lines().size() == 6 && from_ini.values().eye_render == gt4::vr::EyeRender::full, "a mode chosen in vr.ini is kept");
+    }
     press(fresh, kDown);
     check(fresh.lines()[static_cast<std::size_t>(fresh.selected_line())].rfind("Headset pacing:  Follow the game", 0) == 0,
           "the headset pacing follows the game by default");
-    check(press(fresh, kRight) == Change::pacing && fresh.values().pacing == gt4::vr::Pacing::refresh, "and can re-show at every refresh");
+    check(press(fresh, kRight) == Change::none && fresh.values().pacing == gt4::vr::Pacing::game, "the pacing is shown only, vr.ini changes it");
+    check(fresh.lines()[static_cast<std::size_t>(fresh.selected_line())].find("GT4_VR_PACING") != std::string::npos, "and the row says where");
+    // The desktop window while in VR (2026-12-03): 30 Hz by default; Right walks to every game frame, then off.
+    press(fresh, kDown);
+    check(fresh.lines()[static_cast<std::size_t>(fresh.selected_line())].rfind("Desktop window:  30 Hz", 0) == 0 &&
+              fresh.values().window == gt4::vr::WindowRate::half,
+          "the desktop window runs at 30 Hz in VR by default");
+    check(press(fresh, kRight) == Change::window && fresh.values().window == gt4::vr::WindowRate::game &&
+              fresh.lines()[static_cast<std::size_t>(fresh.selected_line())].find("Every game frame") != std::string::npos,
+          "30 Hz -> every game frame (smooth, to record)");
+    check(press(fresh, kRight) == Change::window && fresh.values().window == gt4::vr::WindowRate::off, "-> off");
+    check(press(fresh, kLeft) == Change::window && fresh.values().window == gt4::vr::WindowRate::game, "and back");
     // CAMERA SHAKE: off by default; a preset sets the levels, a level changed by hand makes it Custom.
     press(fresh, kDown);  // the GS GPU thread row
     press(fresh, kDown);
     check(fresh.lines()[static_cast<std::size_t>(fresh.selected_line())] == "# +  CAMERA SHAKE", "the fifth title is CAMERA SHAKE");
-    check(press(fresh, kRight) == Change::layout_menu && fresh.lines().size() == 9 + 10, "Right on CAMERA SHAKE opens its 10 rows");
+    check(press(fresh, kRight) == Change::layout_menu && fresh.lines().size() == 10 + 10, "Right on CAMERA SHAKE opens its 10 rows");
     press(fresh, kDown);
     check(!fresh.values().shake, "the head shake starts off");
     check(press(fresh, kRight) == Change::shake && fresh.values().shake, "the head shake turns on");

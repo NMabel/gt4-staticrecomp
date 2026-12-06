@@ -150,6 +150,73 @@ struct Backend::Impl {
   VkDeviceMemory picture_memory[frame_slots] = {};
   VkImageLayout picture_layouts[frame_slots] = {};
   std::uint64_t presents_dropped = 0, presents_dropped_reported = 0;
+
+  // 2026-12-03: the fence waits of the present paths, timed, so a stall can be put on its site. Groups: the staging copy's
+  // wait for the previous draw ("upload"), the wait for this slot's own draw ("draw"), the waits for the presentation's
+  // submissions ("present"). The pacer thread waits too, so the numbers are under a lock (about ten short locks a frame).
+  enum WaitGroup { wait_upload = 0, wait_draw = 1, wait_present = 2, wait_groups = 3 };
+  struct WaitStat {
+    std::uint64_t n = 0;
+    double total_ms = 0.0, max_ms = 0.0;
+  };
+  std::mutex wait_mutex;
+  WaitStat wait_stats[wait_groups];
+  std::uint32_t slow_waits_logged = 0;  // since the last periodic line (at most 10 per 600 frames)
+  std::uint64_t vr_window_skipped = 0;  // 2026-12-03: window presents left out while VR is active (GT4_VR_WINDOW)
+
+  VkResult timed_wait(WaitGroup group, const char *site, const VkFence &fence, std::uint64_t timeout_ns) {
+    const auto start = std::chrono::steady_clock::now();
+    const VkResult result = vkWaitForFences(device, 1, &fence, VK_TRUE, timeout_ns);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    const std::lock_guard<std::mutex> lock(wait_mutex);
+    WaitStat &stat = wait_stats[group];
+    ++stat.n;
+    stat.total_ms += ms;
+    if (ms > stat.max_ms) stat.max_ms = ms;
+    if (ms > 8.0 && slow_waits_logged < 10) {
+      ++slow_waits_logged;
+      std::fprintf(stderr, "[present-wait] slow wait at %s: %.1f ms\n", site, ms);
+    }
+    return result;
+  }
+
+  // Called once per composed frame; the periodic line every 600 and the counters start again.
+  void report_waits(std::uint64_t composed) {
+    if (composed == 0 || composed % 600 != 0) return;
+    const std::lock_guard<std::mutex> lock(wait_mutex);
+    static constexpr const char *kNames[wait_groups] = {"upload", "draw", "present"};
+    char line[320];
+    int used = std::snprintf(line, sizeof line, "[present-wait] frames=600");
+    for (int g = 0; g < wait_groups && used > 0 && used < static_cast<int>(sizeof line); ++g) {
+      const WaitStat &stat = wait_stats[g];
+      used += std::snprintf(line + used, sizeof line - static_cast<std::size_t>(used), " %s: n=%llu avg=%.2fms max=%.2fms", kNames[g],
+                            static_cast<unsigned long long>(stat.n), stat.n ? stat.total_ms / static_cast<double>(stat.n) : 0.0, stat.max_ms);
+    }
+    std::fprintf(stderr, "%s vr_window_skipped=%llu\n", line, static_cast<unsigned long long>(vr_window_skipped));
+    for (WaitStat &stat : wait_stats) stat = WaitStat{};
+    slow_waits_logged = 0;
+  }
+
+  // 2026-12-03: the desktop window's rate while VR is active (GT4_VR_WINDOW in vr.ini, F2 OPTIMIZATIONS > Desktop window, live).
+  // In VR the headset is what the player looks at; the window's copy, scaling, menu draw and present cost GPU time SteamVR needs,
+  // so 30 Hz is the default. "Every game frame" keeps a smooth 60 on the desktop to record, whatever rate SteamVR throttles the
+  // headset to. The game's clock does not come from the window (its present never blocks on this path: acquire with timeout 0),
+  // so leaving presents out changes nothing about the game's speed.
+  std::chrono::steady_clock::time_point vr_window_last{};
+
+  bool vr_window_present_due() {
+#ifdef GT4_VR_OPENXR
+    const gt4::vr::WindowRate rate = gt4::vr::window_rate();
+    if (rate == gt4::vr::WindowRate::game) return true;
+    if (rate == gt4::vr::WindowRate::off && !gt4::vr::menu_open()) return false;  // Off still shows the F2 menu
+    // 30 Hz: a picture when at least most of a 30 Hz period passed since the last one shown, so a steady 60 shows every other
+    // picture (an even 30, not a time grid beating against the pictures) and a game at 30 shows them all.
+    const auto now = std::chrono::steady_clock::now();
+    if (now - vr_window_last < std::chrono::microseconds(27'000)) return false;
+    vr_window_last = now;
+#endif
+    return true;
+  }
   // What record_frame and record_black draw into: the swapchain images, or the pictures of IN-516.
   VkImage *draw_images = images;
   VkImageLayout *draw_layouts = image_layouts;
@@ -313,9 +380,51 @@ struct Backend::Impl {
 #endif
   }
 
+  // 2026-12-03: in VR the F3 frame graph and the [frame-pace] line time the game's pictures as they go to the headset.
+  bool graph_follows_headset() const {
+#ifdef GT4_VR_OPENXR
+    return present_queue && gt4::vr::active();
+#else
+    return false;
+#endif
+  }
+  // The rhythm of the pictures sent to the headset (renderer thread): what the F3 graph shows in VR, once per 600 pictures as
+  // numbers. "late" counts gaps over 1.5 times the average (a picture left out or a stall), "early" gaps under half of it.
+  std::chrono::steady_clock::time_point pace_last{};
+  std::uint32_t pace_n = 0, pace_late = 0, pace_early = 0;
+  double pace_sum = 0.0, pace_sum_sq = 0.0, pace_min = 0.0, pace_max = 0.0;
+  std::vector<double> pace_gaps;
+  void note_frame_pace() {
+    const auto now = std::chrono::steady_clock::now();
+    const bool first = pace_last.time_since_epoch().count() == 0;
+    const double ms = std::chrono::duration<double, std::milli>(now - pace_last).count();
+    pace_last = now;
+    if (first || ms > 1000.0) return;  // the first picture, or after a pause (a load, the menu): no gap to count
+    if (pace_gaps.capacity() < 600) pace_gaps.reserve(600);
+    pace_gaps.push_back(ms);
+    pace_sum += ms;
+    pace_sum_sq += ms * ms;
+    pace_min = pace_n == 0 ? ms : std::min(pace_min, ms);
+    pace_max = std::max(pace_max, ms);
+    if (++pace_n < 600) return;
+    const double avg = pace_sum / pace_n;
+    const double sd = std::sqrt(std::max(0.0, pace_sum_sq / pace_n - avg * avg));
+    for (const double gap : pace_gaps) {
+      if (gap > 1.5 * avg) ++pace_late;
+      if (gap < 0.5 * avg) ++pace_early;
+    }
+    std::fprintf(stderr, "[frame-pace] %u headset pictures: avg %.2f ms (%.1f fps), sd %.2f ms, min %.2f, max %.2f, late %u, early %u\n",
+                 pace_n, avg, 1000.0 / avg, sd, pace_min, pace_max, pace_late, pace_early);
+    pace_n = pace_late = pace_early = 0;
+    pace_sum = pace_sum_sq = pace_min = pace_max = 0.0;
+    pace_gaps.clear();
+  }
+
   // vkQueuePresentKHR with the log's id and times.
   VkResult queue_present(VkQueue on, VkPresentInfoKHR &present) {
-    if (hud_layer) hud_layer->note_present();
+    // In VR the F3 graph follows the pictures sent to the headset instead (end_frame, 2026-12-03): the window's present leaves
+    // pictures out whenever the monitor is behind (it never waits there), so its times showed a ragged line for a steady game.
+    if (hud_layer && !graph_follows_headset()) hud_layer->note_present();
     if (!frametime_path && !present_wait_enabled) return present_locked(on, present);
     if (frametime_path && !frametime_file) {
       frametime_file = std::fopen(frametime_path, "w");
@@ -1332,6 +1441,7 @@ struct Backend::Impl {
       // PC VR cockpit: the picture is drawn for the headset's view (nearly square), so the window shows it at that shape,
       // not stretched over the monitor's.
       const float head_ratio = gt4::vr::shown_picture_ratio();
+      gt4::vr::note_window_size(extent.width, extent.height);
       PresentRect rect = head_ratio > 0.0f ? present_rect_for(extent.width, extent.height, true, head_ratio)
                                             : present_rect_for(extent.width, extent.height, fill, display_aspect_ratio(aspect));
       // F2 GRAPHICS > Game window: Fill the width. The picture covers the whole window and its top and bottom are cut (the
@@ -1478,12 +1588,12 @@ struct Backend::Impl {
     const std::uint32_t slot = static_cast<std::uint32_t>(submissions % frame_slots);
     if (submissions >= presents_in_flight) {
       const std::uint32_t older = static_cast<std::uint32_t>((submissions - presents_in_flight) % frame_slots);
-      if (vkWaitForFences(device, 1, &fences[older], VK_TRUE, 0) != VK_SUCCESS) {
+      if (timed_wait(wait_present, "own-queue older present", fences[older], 0) != VK_SUCCESS) {
         ++presents_dropped;
         return;
       }
     }
-    vkWaitForFences(device, 1, &fences[slot], VK_TRUE, UINT64_MAX);  // older than `older`: already done
+    timed_wait(wait_present, "own-queue slot present", fences[slot], UINT64_MAX);  // older than `older`: already done
     std::uint32_t index = 0;
     const VkResult acquired = acquire_image(0, acquire_semaphores[slot], index);
     note_present_result(acquired, Rebuild::acquire_out_of_date);
@@ -1494,7 +1604,7 @@ struct Backend::Impl {
     }
     if (acquired != VK_SUCCESS && acquired != VK_SUBOPTIMAL_KHR) return;  // suboptimal: the image is acquired (TASK-145)
     vkResetFences(device, 1, &fences[slot]);
-    vkWaitForFences(device, 1, &draw_fences[slot], VK_TRUE, UINT64_MAX);
+    timed_wait(wait_draw, "own-queue draw", draw_fences[slot], UINT64_MAX);
     vkResetFences(device, 1, &draw_fences[slot]);
 
     // The rendering queue: the picture.
@@ -1511,7 +1621,7 @@ struct Backend::Impl {
       if (!shownOnGpu) {
         // The staging buffer is reused across presents: the previous picture's copy finishes first.
         const std::uint32_t previous = (slot + frame_slots - 1u) % frame_slots;
-        vkWaitForFences(device, 1, &draw_fences[previous], VK_TRUE, UINT64_MAX);
+        timed_wait(wait_upload, "own-queue staging", draw_fences[previous], UINT64_MAX);
         std::memcpy(upload.mapped, frame->pixels.data(), frame->pixels.size() * sizeof(std::uint32_t));
       }
       record_frame(cmd, slot, *frame);
@@ -1622,7 +1732,7 @@ struct Backend::Impl {
   // On the presentation thread: waits for a swapchain image and shows the picture of `slot`. Its semaphore was signalled by the
   // drawing, so it is waited on even when nothing can be shown.
   void show_paced_picture(std::uint32_t slot) {
-    vkWaitForFences(device, 1, &fences[slot], VK_TRUE, UINT64_MAX);
+    timed_wait(wait_present, "paced show", fences[slot], UINT64_MAX);
     vkResetFences(device, 1, &fences[slot]);
     std::uint32_t index = 0;
     const VkResult acquired = acquire_image(100000000, acquire_semaphores[slot], index);
@@ -1672,7 +1782,7 @@ struct Backend::Impl {
       }
     }
     const std::uint32_t slot = static_cast<std::uint32_t>(submissions % frame_slots);
-    vkWaitForFences(device, 1, &draw_fences[slot], VK_TRUE, UINT64_MAX);
+    timed_wait(wait_draw, "paced draw", draw_fences[slot], UINT64_MAX);
     vkResetFences(device, 1, &draw_fences[slot]);
     VkCommandBuffer cmd = command_buffers[slot];
     vkResetCommandBuffer(cmd, 0);
@@ -1685,7 +1795,7 @@ struct Backend::Impl {
     if (frame && frame->valid && ensure_upload(frame->width, frame->height)) {
       if (!shownOnGpu) {
         const std::uint32_t previous = (slot + frame_slots - 1u) % frame_slots;
-        vkWaitForFences(device, 1, &draw_fences[previous], VK_TRUE, UINT64_MAX);
+        timed_wait(wait_upload, "paced staging", draw_fences[previous], UINT64_MAX);
         std::memcpy(upload.mapped, frame->pixels.data(), frame->pixels.size() * sizeof(std::uint32_t));
       }
       record_frame(cmd, slot, *frame);
@@ -1743,9 +1853,9 @@ struct Backend::Impl {
     // At most presents_in_flight submissions outstanding: wait for the one issued two ago.
     if (submissions >= presents_in_flight) {
       const std::uint32_t older = static_cast<std::uint32_t>((submissions - presents_in_flight) % frame_slots);
-      vkWaitForFences(device, 1, &fences[older], VK_TRUE, UINT64_MAX);
+      timed_wait(wait_present, "single-queue older present", fences[older], UINT64_MAX);
     }
-    vkWaitForFences(device, 1, &fences[slot], VK_TRUE, UINT64_MAX);
+    timed_wait(wait_present, "single-queue slot present", fences[slot], UINT64_MAX);
 
     std::uint32_t index = 0;
     const VkResult acquired = acquire_image(UINT64_MAX, acquire_semaphores[slot], index);
@@ -1767,7 +1877,7 @@ struct Backend::Impl {
         // IN-355: not the whole device, which would also wait for the frame the renderer just submitted).
         if (submissions > 0) {
           const std::uint32_t previous = static_cast<std::uint32_t>((submissions - 1) % frame_slots);
-          vkWaitForFences(device, 1, &fences[previous], VK_TRUE, UINT64_MAX);
+          timed_wait(wait_upload, "single-queue staging", fences[previous], UINT64_MAX);
         }
         std::memcpy(upload.mapped, frame->pixels.data(), frame->pixels.size() * sizeof(std::uint32_t));
       }
@@ -2153,6 +2263,12 @@ bool Backend::end_frame(PresentPhase phase) {
     s.nearLayers.hud_final = reinterpret_cast<VkImage>(gpuFrame.hudFinalImage);
     s.nearLayers.hud_width = gpuFrame.hudWidth;
     s.nearLayers.hud_height = gpuFrame.hudHeight;
+    s.nearLayers.hud_layers = gpuFrame.hudLayers;
+    s.nearLayers.hud_scene = reinterpret_cast<VkImage>(gpuFrame.hudSceneImage);
+    s.nearLayers.overlay[0] = gpuFrame.overlayX0;
+    s.nearLayers.overlay[1] = gpuFrame.overlayY0;
+    s.nearLayers.overlay[2] = gpuFrame.overlayX1;
+    s.nearLayers.overlay[3] = gpuFrame.overlayY1;
     s.nearLayers.frame_id = gpuFrame.nearFrameId;
     s.nearLayers.frame_left = gpuFrame.nearFrameIdLeft;
     s.nearLayers.frame_right = gpuFrame.nearFrameIdRight;
@@ -2190,15 +2306,20 @@ bool Backend::end_frame(PresentPhase phase) {
     if (s.frameOnGpu) {
       gt4::vr::deliver_picture(s.gpuImage, nullptr, s.frame.width, s.frame.height, ratio, s.sceneDepthImage, s.sceneDepthWidth,
                                s.sceneDepthHeight, &s.nearLayers);
+      // The window's own HUD (GT4_VR_WINDOW_HUD): the picture that delivery made for the window, when it made one.
+      if (const VkImage window = gt4::vr::window_picture(); window != VK_NULL_HANDLE) s.gpuImage = window;
     } else if (s.frame.pixels.size() >= std::size_t{s.frame.width} * s.frame.height) {
       gt4::vr::deliver_picture(VK_NULL_HANDLE, s.frame.pixels.data(), s.frame.width, s.frame.height, ratio, VK_NULL_HANDLE, 0, 0,
                                nullptr);
     }
+    if (s.hud_layer) s.hud_layer->note_present();  // the F3 graph's point in VR (queue_present)
+    s.note_frame_pace();
   }
 #endif
   s.presentedVblank = s.stats.flushes;
   s.composeTotalUs += s.renderer->Timings().composeUs;
   ++s.composedFrames;
+  s.report_waits(s.composedFrames);  // 2026-12-03: the fence-wait timers, one line per 600 composed frames
   hwgs::present::FrameStamp stamp;
   stamp.guestFrame = ++s.guestFrames;
   stamp.phase = phase == PresentPhase::field_odd    ? hwgs::present::Phase::FieldOdd
@@ -2225,6 +2346,16 @@ void Backend::present_slot() {
     s.shownFrame.pixels.assign(s.frame.pixels.begin(), s.frame.pixels.end());
     s.shownOnGpu = s.frameOnGpu;
   }
+#ifdef GT4_VR_OPENXR
+  // 2026-12-03: in VR the window follows GT4_VR_WINDOW (F2 Desktop window). Left out here, after the scheduler's decision and the
+  // shownFrame update above, so its held/dropped counts and a later hold are as before; no swapchain image is acquired, no
+  // fence is reset and nothing is submitted for a skipped picture. Only with the own presentation queue (VR always has it): there
+  // the window's present never blocks, so the game's clock (the audio, host_io.cpp, and the headset's pacing) is untouched.
+  if (s.present_queue && gt4::vr::active() && !s.vr_window_present_due()) {
+    ++s.vr_window_skipped;
+    return;
+  }
+#endif
   const auto start = std::chrono::steady_clock::now();
   s.present_frame(s.shownFrame.valid ? &s.shownFrame : nullptr);
   const std::chrono::duration<double, std::micro> elapsed = std::chrono::steady_clock::now() - start;

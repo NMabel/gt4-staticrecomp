@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace gt4::vr {
 
@@ -24,10 +25,22 @@ enum class EyeRender { full, left_from_game, alternate, single_pass, cars_only }
 // ready, so SteamVR sees the game's real rate and its own throttling / motion smoothing (Auto) applies; `refresh` ends one every
 // refresh, re-showing the last picture (before 2026-11-25).
 enum class Pacing { game, refresh };
+// How often the desktop window shows the game while VR is active (GT4_VR_WINDOW, F2 OPTIMIZATIONS; 2026-12-03): `game` every game
+// picture (a smooth 60 to record, whatever rate SteamVR throttles the headset to), `half` 30 times a second (less GPU work beside
+// SteamVR), `off` not at all (the window keeps its last picture). Outside VR the window always shows every picture.
+enum class WindowRate { game, half, off };
+const char *window_rate_name(WindowRate rate);  // the GT4_VR_WINDOW word: game | 30 | off
 // Where the race HUD is shown with the stereo eye pass (GT4_VR_HUD, F2 HUD section): `quad` takes it out of the eyes and shows it
 // on a panel in the car (the seat's space, never on the head), `picture` leaves it drawn into the eyes as the game drew it (flat at
 // the screen), `off` shows no HUD at all.
 enum class HudMode { quad, picture, off };
+// How the desktop window shows the race HUD while the head-tracked picture is shown (GT4_VR_WINDOW_HUD, F2 GRAPHICS; 2026-12-04):
+// `fit` takes the HUD the game drew out of the picture and draws it again whole, at its own shape (the game's 16:9), in the part of
+// the picture the window shows (with the window's fill, its top and bottom are cut); `headset` draws it where the headset shows it
+// (the HUD panel in the car, seen from the head's pose); `game` leaves it as the game drew it (squeezed into the headset's view's
+// shape, and cut with the fill). The headset is not affected.
+enum class WindowHud { fit, headset, game };
+const char *window_hud_name(WindowHud mode);  // the GT4_VR_WINDOW_HUD word: fit | headset | game
 const char *eye_render_name(EyeRender mode);  // the GT4_VR_EYE_RENDER word
 
 struct Settings {
@@ -62,14 +75,17 @@ struct Settings {
   EyeRender eye_render = EyeRender::single_pass;
   int pose_lead_ms = kPoseLeadAuto;
   Pacing pacing = Pacing::game;  // GT4_VR_PACING: game | refresh
+  WindowRate window = WindowRate::half;  // GT4_VR_WINDOW: game | 30 | off
   // The HUD panel in the car: GT4_VR_HUD (quad | picture | off); GT4_VR_HUD_DISTANCE metres in front of the seated head (0.3 .. 5);
-  // GT4_VR_HUD_SIZE its size against the view the game draws (0.1 .. 1.5; 1 covers the HUD at the angles the game drew it);
-  // GT4_VR_HUD_X / _Y its move right / up in metres (-1 .. 1). The panel always turns to face the seated head.
+  // GT4_VR_HUD_WIDTH its width in metres (0.3 .. 4; its height follows the picture's shape); GT4_VR_HUD_X / _Y its move right / up
+  // in metres (-1 .. 1). The panel always turns to face the seated head. By default it is 1.5 m wide, 1.3 m ahead and 12 cm below
+  // eye level, tilted back to face the eyes: a display in front of the seat, looked at with a slight glance down.
+  // (GT4_VR_HUD_SIZE, a share of the view, is no longer read.)
   HudMode hud = HudMode::quad;
-  float hud_distance_m = 1.0f;
-  float hud_size = 0.55f;
+  float hud_distance_m = 1.3f;
+  float hud_width_m = 1.5f;
   float hud_x_m = 0.0f;
-  float hud_y_m = 0.0f;
+  float hud_y_m = -0.12f;
   // The head shake of the head-tracked cockpit (vr_shake.hpp): GT4_VR_SHAKE (0 off, 1 on; off by default until the owner has judged
   // it) and its strengths in percent, 0 .. 200: GT4_VR_SHAKE_HEAD (the whole sum), GT4_VR_SHAKE_SWAY (the road), GT4_VR_SHAKE_ENGINE
   // (the engine's buzz), GT4_VR_SHAKE_BUMPS (kerbs, bumps, landings, collisions, gear changes). 100 % = 1.
@@ -94,6 +110,13 @@ struct Settings {
   // GT4_VR_WINDOW_FILL: 1 fills the game window's width with the head-tracked picture (cut at the top and bottom, a closer look)
   // instead of fitting its height (black bars at the sides). The headset is not affected.
   bool window_fill = false;
+  WindowHud window_hud = WindowHud::fit;  // GT4_VR_WINDOW_HUD: fit | headset | game (WindowHud)
+  // GT4_VR_ALL_CAMERAS_3D: 1 (default) draws every race camera head-tracked in stereo 3D like the cockpit (the chase views too);
+  // 0 only the in-car ones (the others stay on the 2D screen). Menus, replays and the pre-race scenes are 2D either way.
+  bool all_cameras_3d = true;
+  // GT4_VR_GS_THREAD: CoreGS records its GPU work on a thread of its own. launcher (-1, default): as the launcher's GS thread setting
+  // chose (GT4_CORE2_THREADED); on (1) or off (0): decided here, whatever the launcher says.
+  int gs_thread = -1;
   int mip_groups_tint = -1;            // GT4_VR_MIP_GROUPS_TINT: 1 tints the texture groups (a check), 0 not
   int aniso = -1;                      // GT4_VR_ANISO: 0 off, 2, 4, 8 or 16 samples
   // GT4_VR_CAMERA_OFFSET_<mount>=x,y,z: the F2 menu's camera calibration, metres in the camera's own axes (x right, y up, z back),
@@ -107,6 +130,12 @@ struct Settings {
   // runs (the eyes get the frame as drawn, so the multiplier is the eye resolution). "launcher" (0): the launcher's GT4_HW_SCALE.
   static constexpr int kRenderScaleLauncher = 0, kRenderScaleMin = 50, kRenderScaleMax = 200, kRenderScaleStep = 25;
   int render_scale = 100;
+  // GT4_VR_RESOLUTION (vr.ini only, not in the F2 menu): the largest multiplier the game renders at in VR. The multiplier follows
+  // SteamVR's resolution setting live, never above this number: 3 by default (640 x 448 times 3 per eye), 1 .. 8 asks for another
+  // largest one (2 lighter, 4 or 5 sharper and heavier), "match" (0) has no largest one: SteamVR's resolution decides, whatever it is
+  // (within the GPU's and the runtime's limits).
+  static constexpr int kResolutionMatch = 0, kResolutionDefault = 3, kResolutionMax = 8;
+  int resolution_max = kResolutionDefault;
 };
 
 // The multiplier for a headset picture of `width` x `height` at `render_scale` percent (a step of 50 .. 200), within 1 .. `ceiling`.
@@ -128,6 +157,14 @@ const char *stereo_name(Stereo stereo);
 // empty, start with '#' or name nothing known are ignored.
 std::function<const char *(const char *)> with_config_file(const std::function<const char *(const char *)> &lookup,
                                                            const std::string &file_text);
+// The file text without the "GT4_VR_NAME=value" lines whose value parse() refuses (each checked on its own, as if it were the only
+// variable set), so one bad or half-written line never stops the game; the rest of the file is kept as it is (comments, blank lines,
+// unknown names too). `dropped` gets "<line> (<reason>)" for each line removed. Only the file is lenient: an invalid value in the
+// environment still refuses to start.
+std::string drop_invalid_config_lines(const std::string &file_text, std::vector<std::string> &dropped);
+// Writes `text` to the file `path` (UTF-8): atomic, a temporary file beside it then a rename, so a crash leaves the old file or the
+// new one, never half of one. On failure returns false and `error` says why.
+bool write_config_file(const std::string &path, const std::string &text, std::string &error);
 // The file text for these values (the screen and the stereo mode; GT4_VR itself is the launcher's switch, not saved).
 std::string config_file_text(const Settings &settings);
 

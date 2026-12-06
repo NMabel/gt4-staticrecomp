@@ -6,6 +6,7 @@
 #include "vr_resolution_change.hpp"
 #include "vr_settings.hpp"
 #include "vr_stereo.hpp"
+#include "vr_hotkeys.hpp"
 #include "../hw_gs/core2/core2_tuning.hpp"
 
 #define XR_USE_GRAPHICS_API_VULKAN
@@ -22,8 +23,8 @@
 #include <cstdlib>
 #include <algorithm>
 #include <cstring>
-#include <fstream>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -34,7 +35,30 @@ void apply_graphics(const menu::Values &values);  // the F2 menu GRAPHICS sectio
 bool show_newest(bool wait_for_new);  // VR thread: the newest delivered picture into the swapchain (below)
 std::uint32_t current_camera_mount();  // the in-car camera in use (below)
 
-constexpr std::uint32_t kSlots = 8;  // the backend uses 3 (frame_slots); a few to spare
+// Wait timers (2026-12-03, frame instability): count, total and worst of one kind of wait, in ms. Each instance is touched by one
+// thread only (the deliver_picture ones by the renderer thread, the show ones by the VR thread), so no atomics.
+struct WaitStat {
+  std::uint64_t n = 0;
+  double total = 0.0, worst = 0.0;
+  void add(double ms) {
+    ++n;
+    total += ms;
+    worst = std::max(worst, ms);
+  }
+  double avg() const { return n ? total / static_cast<double>(n) : 0.0; }
+  void clear() { *this = WaitStat{}; }
+};
+double ms_since(std::chrono::steady_clock::time_point t) {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+}
+WaitStat g_show_new, g_show_deliver_fence, g_show_show_fence, g_show_image;  // VR thread: show_newest and its swapchain image waits
+
+// The pictures on their way to the headset. Each slot holds a picture and, in depth stereo, its own depth, near-layer and HUD
+// copies: about 180 MB at the 4x render scale. 8 before 2026-12-03 (1.5 GB of them at 4x, on an 8 GB card SteamVR shares: the
+// freezes of the 2026-12-01/03 sessions); 4 is the backend's 3 frame slots and one to spare. Only one slot is read at a time (the
+// VR thread's show), and deliver_picture passes over that one, so the game does not wait for a show.
+constexpr std::uint32_t kSlots = 4;
+static_assert(kSlots <= stereo::kMaxSlots, "the stereo pass serves slot numbers below kMaxSlots");
 
 struct SlotImage {
   VkImage image = VK_NULL_HANDLE;
@@ -96,6 +120,7 @@ struct State {
   std::uint64_t shown = 0;       // VR thread: the number of the picture in the swapchain
   std::mutex stereo_mutex;       // the stereo pass is used by the GS thread (copies) and the VR thread (eye pass)
   std::atomic<int> pacing{static_cast<int>(Pacing::game)};
+  std::atomic<int> window_rate{static_cast<int>(WindowRate::half)};  // the desktop window while in VR (F2, live; window_rate())
   bool instance_ready = false;
 
   // The screen swapchain: one picture for both eyes (a quad layer).
@@ -120,6 +145,7 @@ struct State {
   XrSwapchain eyes = XR_NULL_HANDLE;
   std::uint32_t eyes_width = 0, eyes_height = 0;
   std::vector<XrSwapchainImageVulkan2KHR> eyes_images;
+  bool eyes_storage = false;  // the eyes swapchain accepted UNORDERED_ACCESS | MUTABLE_FORMAT (stereo::Parameters::target_storage)
   XrSwapchain acquired = XR_NULL_HANDLE;  // the swapchain record_show acquired (screen or eyes)
   // The HUD panel (F2 HUD, HudMode::quad): the HUD on its own (the eye pass leaves it out of the eyes), shown as a quad in the seat's
   // space facing the seated head. Grows only, like the eyes swapchain.
@@ -131,7 +157,7 @@ struct State {
   std::uint32_t pending_hud_width = 0, pending_hud_height = 0, picture_hud_width = 0, picture_hud_height = 0;  // its size (the picture's)
   std::atomic<bool> hud_has_picture{false};
   std::atomic<int> hud_mode{static_cast<int>(HudMode::quad)};
-  std::atomic<float> hud_distance_m{1.0f}, hud_size{0.55f}, hud_x_m{0.0f}, hud_y_m{0.0f};
+  std::atomic<float> hud_distance_m{1.3f}, hud_width_m{1.5f}, hud_x_m{0.0f}, hud_y_m{-0.12f};
   std::atomic<bool> shake_on{false};  // the head shake (vr_shake.hpp): on, and its strengths
   std::atomic<float> shake_head{0.6f}, shake_sway{0.6f}, shake_engine{0.6f}, shake_bumps{0.6f};
   std::atomic<float> shake_settle{0.65f}, shake_settle_speed{1.0f}, shake_corner{1.0f}, shake_cabin{1.0f};
@@ -146,6 +172,7 @@ struct State {
   std::atomic<std::uint32_t> max_swapchain_width{0};
   std::atomic<std::uint32_t> refresh_hz{0};
   std::atomic<int> render_percent{100};
+  std::atomic<std::uint32_t> render_cap{3};  // vr.ini GT4_VR_RESOLUTION: the largest multiplier (0: none)
   std::atomic<std::uint32_t> multiplier_now{0}, render_ceiling{0};
   std::atomic<std::uint32_t> native_width{640}, native_height{448};
   std::atomic<std::uint32_t> shown_eye_width{0}, shown_eye_height{0};  // each eye's picture the last show sent
@@ -165,6 +192,10 @@ struct State {
   std::atomic<bool> resolution_changing{false};
   std::atomic<std::uint32_t> resolution_too_heavy{0};
   std::atomic<bool> window_fill{false};  // F2 GRAPHICS > Game window: fill its width (window_fills_width)
+  std::atomic<int> window_hud{static_cast<int>(WindowHud::fit)};  // F2 GRAPHICS > Window HUD (settings.hpp WindowHud)
+  std::atomic<std::uint32_t> window_width{0}, window_height{0};  // the game window's size (note_window_size; 0 unknown)
+  // GS thread: the window's picture the last deliver_picture made (the picture with its HUD placed for the window), or none.
+  VkImage window_picture = VK_NULL_HANDLE;
   std::atomic<float> world_scale{1.0f};  // the menu's world scale: every stereo mode's eye distance is ipd / it
   bool world_scale_changed = false;       // under menu_mutex: the seat is set again when the menu closes
 
@@ -210,6 +241,7 @@ struct State {
   std::mutex menu_mutex;
   std::unique_ptr<menu::Menu> menu;           // under menu_mutex
   Stereo stereo = Stereo::mono;               // under menu_mutex
+  std::atomic<bool> all_cameras_3d{true};     // the menu's "Other race cameras" (settings.hpp)
   std::atomic<float> fov_correction{1.0f};    // the menu's cockpit view zoom
   std::atomic<bool> menu_open{false};
   std::atomic<std::uint64_t> menu_version{0};  // bumped whenever the menu's picture changes
@@ -263,6 +295,8 @@ struct State {
   std::thread thread;
   std::atomic<bool> stop{false};
   std::atomic<bool> active{false};
+  std::atomic<bool> runtime_ended{false};  // SteamVR is gone or the session was lost: VR stays off for the rest of this run
+  std::atomic<bool> thread_done{false};    // the last statement of frame_loop ran (the exit hook waits for it)
 };
 
 State &state() {
@@ -271,7 +305,7 @@ State &state() {
 }
 
 const char *xr_text(XrResult result) {
-  static char text[XR_MAX_RESULT_STRING_SIZE];
+  thread_local char text[XR_MAX_RESULT_STRING_SIZE];  // the VR thread and the GS thread both call this
   if (state().xr == XR_NULL_HANDLE || XR_FAILED(xrResultToString(state().xr, result, text))) {
     std::snprintf(text, sizeof text, "XrResult %d", static_cast<int>(result));
   }
@@ -282,6 +316,24 @@ bool xr_ok(XrResult result, const char *what) {
   if (XR_SUCCEEDED(result)) return true;
   std::fprintf(stderr, "[vr] %s failed: %s; the game goes on as a flat-screen game\n", what, xr_text(result));
   return false;
+}
+
+// Waits for the acquired swapchain image in slices of 100 ms, so the VR thread notices s.stop when SteamVR hangs. XR_TIMEOUT_EXPIRED
+// is a success code in OpenXR: the caller must test `== XR_SUCCESS`, not XR_SUCCEEDED.
+XrResult wait_swapchain_image(XrSwapchain swapchain) {
+  State &s = state();
+  XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+  wait.timeout = 100'000'000;
+  XrResult result = xrWaitSwapchainImage(swapchain, &wait);
+  while (result == XR_TIMEOUT_EXPIRED && !s.stop) {
+    static std::atomic<int> reported{0};
+    const int n = reported.fetch_add(1);
+    if (n < 5 || n % 100 == 0) {
+      std::fprintf(stderr, "[vr] waiting for a swapchain image from SteamVR (its compositor holds it)\n");
+    }
+    result = xrWaitSwapchainImage(swapchain, &wait);
+  }
+  return result;
 }
 
 template <class F>
@@ -498,8 +550,24 @@ const XrCompositionLayerBaseHeader *build_screen_layer(ScreenLayers &out, const 
 void handle_events() {
   State &s = state();
   XrEventDataBuffer event{XR_TYPE_EVENT_DATA_BUFFER};
-  while (xrPollEvent(s.xr, &event) == XR_SUCCESS) {
-    if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
+  XrResult polled;
+  while ((polled = xrPollEvent(s.xr, &event)) == XR_SUCCESS) {
+    if (event.type == XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING) {
+      std::fprintf(stderr, "[vr] SteamVR is shutting down (instance loss pending); the game goes on in its window\n");
+      s.running = false;
+      s.runtime_ended = true;
+      s.stop = true;
+    } else if (event.type == XR_TYPE_EVENT_DATA_EVENTS_LOST) {
+      const auto &lost = *reinterpret_cast<XrEventDataEventsLost *>(&event);
+      std::fprintf(stderr, "[vr] OpenXR lost %u event(s)\n", lost.lostEventCount);
+    } else if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
+      // The seat is kept in LOCAL coordinates, which SteamVR moves when it recentres: the seat is stale after it.
+      const auto &pending = *reinterpret_cast<XrEventDataReferenceSpaceChangePending *>(&event);
+      if (pending.referenceSpaceType == XR_REFERENCE_SPACE_TYPE_LOCAL) {
+        s.recentre_requested = true;
+        std::fprintf(stderr, "[vr] SteamVR moved the seated origin (its recentre): the seat is set again\n");
+      }
+    } else if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED) {
       const auto &changed = *reinterpret_cast<XrEventDataSessionStateChanged *>(&event);
       s.session_state = changed.state;
       if (changed.state == XR_SESSION_STATE_READY) {
@@ -513,6 +581,7 @@ void handle_events() {
         std::fprintf(stderr, "[vr] session stopped by the runtime\n");
       } else if (changed.state == XR_SESSION_STATE_EXITING || changed.state == XR_SESSION_STATE_LOSS_PENDING) {
         s.running = false;
+        s.runtime_ended = true;
         s.stop = true;
         std::fprintf(stderr, "[vr] the runtime ended the session; the game goes on in its window\n");
       }
@@ -525,6 +594,16 @@ void handle_events() {
       }
     }
     event = XrEventDataBuffer{XR_TYPE_EVENT_DATA_BUFFER};
+  }
+  if (XR_FAILED(polled)) {  // XR_EVENT_UNAVAILABLE is a success code: the queue is just empty
+    static bool reported = false;
+    if (!reported) {
+      reported = true;
+      std::fprintf(stderr, "[vr] xrPollEvent failed: %s; VR stops, the game goes on in its window\n", xr_text(polled));
+    }
+    s.running = false;
+    s.runtime_ended = true;
+    s.stop = true;
   }
 }
 
@@ -706,9 +785,7 @@ bool update_telemetry() {
     std::lock_guard<std::mutex> queue(*s.queue_mutex);
     if (XR_FAILED(xrAcquireSwapchainImage(t.swapchain, nullptr, &index))) return t.has_picture;
   }
-  XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-  wait.timeout = XR_INFINITE_DURATION;
-  const bool waited = XR_SUCCEEDED(xrWaitSwapchainImage(t.swapchain, &wait));
+  const bool waited = wait_swapchain_image(t.swapchain) == XR_SUCCESS;
   std::lock_guard<std::mutex> queue(*s.queue_mutex);
   if (waited) {
     vkResetFences(s.device, 1, &t.fence);
@@ -882,9 +959,7 @@ void upload_panel() {
     std::lock_guard<std::mutex> queue(*s.queue_mutex);
     if (XR_FAILED(xrAcquireSwapchainImage(p.swapchain, nullptr, &index))) return;
   }
-  XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-  wait.timeout = XR_INFINITE_DURATION;
-  const bool waited = XR_SUCCEEDED(xrWaitSwapchainImage(p.swapchain, &wait));
+  const bool waited = wait_swapchain_image(p.swapchain) == XR_SUCCESS;
   std::lock_guard<std::mutex> queue(*s.queue_mutex);
   if (waited) {
     vkResetFences(s.device, 1, &p.fence);
@@ -971,8 +1046,37 @@ void read_asked_size(const XrView *views, float horizontal) {
 constexpr float kTelemetryRight = 0.42f, kTelemetryUp = 0.24f, kTelemetryDistance = 1.0f, kTelemetryWidth = 0.40f;
 
 // The headset's frame loop: at the headset's refresh, independent of the game's 60 frames per second.
+// A failed xrWaitFrame / xrBeginFrame: logged (rate-limited), and a lost session or instance ends VR; any other failure waits a
+// moment so the loop does not spin.
+void frame_call_failed(const char *call, XrResult result) {
+  State &s = state();
+  static int reported = 0;
+  if (reported < 5 || reported % 1000 == 0) {
+    std::fprintf(stderr, "[vr] %s failed: %s\n", call, xr_text(result));
+  }
+  ++reported;
+  if (result == XR_ERROR_SESSION_LOST || result == XR_ERROR_INSTANCE_LOST) {
+    s.runtime_ended = true;
+    s.stop = true;
+  } else {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+}
+
 void frame_loop() {
   State &s = state();
+  // 2026-12-03: the VR thread must win the CPU against the game's threads (frame instability at 90 Hz): highest priority, once.
+  // GT4_VR_THREAD_PRIORITY=0 leaves it as it was.
+  {
+    const char *v = std::getenv("GT4_VR_THREAD_PRIORITY");
+    if (v && std::atoi(v) == 0) {
+      std::fprintf(stderr, "[vr] VR thread priority: unchanged (GT4_VR_THREAD_PRIORITY=0)\n");
+    } else if (SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST)) {
+      std::fprintf(stderr, "[vr] VR thread priority: highest\n");
+    } else {
+      std::fprintf(stderr, "[vr] VR thread priority: unchanged (SetThreadPriority failed, error %lu)\n", GetLastError());
+    }
+  }
   bool home_was_down = false;
   while (!s.stop) {
     handle_events();
@@ -1008,7 +1112,11 @@ void frame_loop() {
       std::chrono::steady_clock::time_point last_frame{};
     } pace;
     const auto wait_start = std::chrono::steady_clock::now();
-    if (XR_FAILED(xrWaitFrame(s.session, nullptr, &frame))) continue;
+    const XrResult wait_result = xrWaitFrame(s.session, nullptr, &frame);
+    if (XR_FAILED(wait_result)) {
+      frame_call_failed("xrWaitFrame", wait_result);
+      continue;
+    }
     const auto wait_done = std::chrono::steady_clock::now();
     double loop_this_ms = 0.0;  // since the previous frame's wait ended (resolution::frame_on_time)
     {
@@ -1026,9 +1134,14 @@ void frame_loop() {
     if (frame.predictedDisplayPeriod > 0) {  // the headset's refresh rate (F3 HUD)
       s.refresh_hz = static_cast<std::uint32_t>(1.0e9 / static_cast<double>(frame.predictedDisplayPeriod) + 0.5);
     }
+    XrResult begin_result = XR_SUCCESS;
     {
       std::lock_guard<std::mutex> queue(*s.queue_mutex);
-      if (XR_FAILED(xrBeginFrame(s.session, nullptr))) continue;
+      begin_result = xrBeginFrame(s.session, nullptr);
+    }
+    if (XR_FAILED(begin_result)) {
+      frame_call_failed("xrBeginFrame", begin_result);
+      continue;
     }
 
     // The head pose lead (F2 menu, GT4_VR_POSE_LEAD): the head for the game's camera is predicted that much past this headset
@@ -1044,7 +1157,7 @@ void frame_loop() {
                          (head.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT);
     // Home recentres: the screen moves in front of where the player looks now (the key works without window focus,
     // the player wears the headset).
-    const bool home_down = (GetAsyncKeyState(VK_HOME) & 0x8000) != 0;
+    const bool home_down = hotkeys::down(VK_HOME);
     const bool recentre_now = (home_down && !home_was_down) || s.recentre_requested.exchange(false) || !s.centred;
     if (tracked && recentre_now) centre_on(head.pose);
     home_was_down = home_down;
@@ -1139,7 +1252,7 @@ void frame_loop() {
     XrCompositionLayerQuad menu_layer{XR_TYPE_COMPOSITION_LAYER_QUAD};
     XrCompositionLayerQuad telemetry_layer{XR_TYPE_COMPOSITION_LAYER_QUAD};
     ScreenLayers screen_layers;
-    const XrCompositionLayerBaseHeader *layers[4] = {};
+    const XrCompositionLayerBaseHeader *layers[8] = {};
     XrCompositionLayerQuad hud_layer{XR_TYPE_COMPOSITION_LAYER_QUAD};
     std::uint32_t layer_count = 0;
     // Lock order everywhere: the queue, then the swapchain (after_show_submit runs with the queue held).
@@ -1208,8 +1321,16 @@ void frame_loop() {
         if (stereo_picture && s.picture_hud && s.hud != XR_NULL_HANDLE && s.hud_has_picture.load() &&
             s.hud_mode.load() == static_cast<int>(HudMode::quad)) {
           // The HUD panel, in the seat's space (it stays with the car, never with the head): `distance` in front of the seated head,
-          // moved right / up, and turned to face the seated head. At size 1 it covers the HUD at the angles the game drew it.
-          const float distance = s.hud_distance_m.load(), size = s.hud_size.load();
+          // moved right / up (by default 12 cm below eye level), and turned to face the seated head, so a panel below the eyes tilts
+          // back towards them. It is `width` metres wide and has the picture's shape (the screen's aspect, as the game laid the HUD
+          // out), whatever the headset's lenses.
+          const float distance = s.hud_distance_m.load(), width = s.hud_width_m.load();
+          float ratio = s.picture_ratio;
+          {
+            std::lock_guard<std::mutex> lock(s.pose_mutex);
+            if (s.layout.aspect > 0.0f) ratio = s.layout.aspect;
+          }
+          if (!(ratio > 0.1f)) ratio = 16.0f / 9.0f;
           const XrVector3f centre{s.hud_x_m.load(), s.hud_y_m.load(), -distance};
           const float length = std::sqrt(centre.x * centre.x + centre.y * centre.y + centre.z * centre.z);
           const XrVector3f to_head{-centre.x / length, -centre.y / length, -centre.z / length};  // the quad's front (+z) faces it
@@ -1224,7 +1345,7 @@ void frame_loop() {
           hud_layer.subImage.imageRect = {{0, 0}, {static_cast<std::int32_t>(s.picture_hud_width), static_cast<std::int32_t>(s.picture_hud_height)}};
           hud_layer.pose.orientation = multiply(seat.orientation, facing);
           hud_layer.pose.position = {seat.position.x + offset.x, seat.position.y + offset.y, seat.position.z + offset.z};
-          hud_layer.size = {size * 2.0f * distance * drawn.tan_right, size * 2.0f * distance * drawn.tan_up};
+          hud_layer.size = {width, width / ratio};
           layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader *>(&hud_layer);
         }
       } else {
@@ -1307,6 +1428,17 @@ void frame_loop() {
                      static_cast<unsigned long long>(pace.frames), std::chrono::duration<double>(end_done - pace.since).count(),
                      pace.loop_ms / n, n > 0 && pace.loop_ms > 0 ? 1000.0 / (pace.loop_ms / n) : 0.0, pace.period_ms / n, pace.wait_ms / n,
                      pace.wait_max_ms, pace.end_ms / n, pace.end_max_ms, static_cast<unsigned long long>(pace.not_rendered));
+        // Where show_newest (this thread) waits: for a new picture, for the delivery copy, for the previous show, for a swapchain image.
+        std::fprintf(stderr,
+                     "[vrshow] %llu shows: wait for new picture %.1f ms avg (max %.1f, %llu waits), delivery fence %.1f (max %.1f), "
+                     "show fence %.1f (max %.1f), swapchain image %.1f (max %.1f) ms\n",
+                     static_cast<unsigned long long>(g_show_deliver_fence.n), g_show_new.avg(), g_show_new.worst,
+                     static_cast<unsigned long long>(g_show_new.n), g_show_deliver_fence.avg(), g_show_deliver_fence.worst,
+                     g_show_show_fence.avg(), g_show_show_fence.worst, g_show_image.avg(), g_show_image.worst);
+        g_show_new.clear();
+        g_show_deliver_fence.clear();
+        g_show_show_fence.clear();
+        g_show_image.clear();
         pace.since = end_done;
         pace.frames = pace.not_rendered = 0;
         pace.wait_ms = pace.end_ms = pace.period_ms = pace.wait_max_ms = pace.end_max_ms = pace.loop_ms = 0.0;
@@ -1317,6 +1449,15 @@ void frame_loop() {
       if (reported++ < 20) std::fprintf(stderr, "[vr] xrEndFrame failed (%d) with %u layer(s), stereo %d\n", static_cast<int>(ended), layer_count, stereo_picture ? 1 : 0);
     }
   }
+  if (s.runtime_ended) {
+    // Stops the GS thread copying every picture to the headset (deliver_picture returns early when not active) and F2 opening an
+    // invisible menu that takes the pad. stop() still cleans up: it checks s.session, not active.
+    s.menu_open = false;
+    s.calibrating = false;
+    s.active = false;
+    std::fprintf(stderr, "[vr] VR is off for the rest of this run (restart the game for the headset)\n");
+  }
+  s.thread_done = true;
 }
 
 }  // namespace
@@ -1511,16 +1652,41 @@ bool start(VkInstance instance, VkPhysicalDevice physical, VkDevice device, std:
   XrSessionCreateInfo create{XR_TYPE_SESSION_CREATE_INFO};
   create.next = &binding;
   create.systemId = s.system;
+  // stop() cleans only when s.session is set, so a failed start frees the pools and fences made above itself.
+  const auto free_commands = [&] {
+    for (SlotCommands &c : s.commands) {
+      if (c.deliver_fence) vkDestroyFence(device, c.deliver_fence, nullptr);
+      if (c.show_fence) vkDestroyFence(device, c.show_fence, nullptr);
+      c = SlotCommands{};
+    }
+    if (s.deliver_pool) vkDestroyCommandPool(device, s.deliver_pool, nullptr);
+    if (s.show_pool) vkDestroyCommandPool(device, s.show_pool, nullptr);
+    s.deliver_pool = s.show_pool = VK_NULL_HANDLE;
+  };
   if (!xr_ok(xrCreateSession(s.xr, &create, &s.session), "xrCreateSession")) {
+    s.session = XR_NULL_HANDLE;
+    free_commands();
     s.instance_ready = false;
     return false;
   }
   XrReferenceSpaceCreateInfo space{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
   space.poseInReferenceSpace.orientation.w = 1.0f;
   space.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
-  xrCreateReferenceSpace(s.session, &space, &s.local);
-  space.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
-  xrCreateReferenceSpace(s.session, &space, &s.view);
+  XrResult spaces_result = xrCreateReferenceSpace(s.session, &space, &s.local);
+  if (XR_SUCCEEDED(spaces_result)) {
+    space.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
+    spaces_result = xrCreateReferenceSpace(s.session, &space, &s.view);
+  }
+  if (!xr_ok(spaces_result, "xrCreateReferenceSpace")) {
+    if (s.view != XR_NULL_HANDLE) xrDestroySpace(s.view);
+    if (s.local != XR_NULL_HANDLE) xrDestroySpace(s.local);
+    s.view = s.local = XR_NULL_HANDLE;
+    xrDestroySession(s.session);
+    s.session = XR_NULL_HANDLE;
+    free_commands();
+    s.instance_ready = false;
+    return false;
+  }
   const Settings &settings = gt4::vr::settings();
   std::fprintf(stderr,
                "[vr] session created (stereo %s, screen %.1f m wide at %.1f m, height %+.2f m, curve %.2f%s, shape %s); "
@@ -1536,10 +1702,16 @@ bool start(VkInstance instance, VkPhysicalDevice physical, VkDevice device, std:
     values.curve = settings.screen_curve;
     values.aspect_choice = menu::aspect_choice_for(settings.screen_aspect);
     values.stereo = settings.stereo;
+    values.all_cameras_3d = settings.all_cameras_3d;
     values.world_scale = settings.world_scale;
     values.pose_lead_ms = settings.pose_lead_ms;
     values.eye_render = settings.eye_render;
-    values.gs_thread = std::getenv("GT4_CORE2_THREADED") != nullptr && std::strcmp(std::getenv("GT4_CORE2_THREADED"), "0") != 0;
+    values.gs_thread = settings.gs_thread >= 0 ? settings.gs_thread != 0
+                                               : std::getenv("GT4_CORE2_THREADED") != nullptr && std::strcmp(std::getenv("GT4_CORE2_THREADED"), "0") != 0;
+    if (settings.gs_thread >= 0) {  // vr.ini decides: CoreGS follows it at its next VBlank, from the first frame
+      ::hwgs::core2::tuning::gpu_thread.store(settings.gs_thread);
+      std::fprintf(stderr, "[vr] GS GPU thread: %s (vr.ini GT4_VR_GS_THREAD)\n", settings.gs_thread ? "on" : "off");
+    }
     values.curve_supported = s.cylinder_supported;
     // GRAPHICS: what vr.ini chose, else what CoreGS's own variables start with.
     const auto env_int = [](const char *name, int fallback) {
@@ -1554,11 +1726,13 @@ bool start(VkInstance instance, VkPhysicalDevice physical, VkDevice device, std:
     if (settings.mip_groups_tint >= 0) values.groups_tint = settings.mip_groups_tint != 0;
     values.clear_windows = settings.clear_windows;
     values.window_fill = settings.window_fill;
+    values.window_hud = settings.window_hud;
     values.render_scale = 100;  // SteamVR's resolution, as it is (the F2 row only shows it)
     values.pacing = settings.pacing;
+    values.window = settings.window;
     values.hud = settings.hud;
     values.hud_distance_m = settings.hud_distance_m;
-    values.hud_size = settings.hud_size;
+    values.hud_width_m = settings.hud_width_m;
     values.hud_x_m = settings.hud_x_m;
     values.hud_y_m = settings.hud_y_m;
     values.shake = settings.shake;
@@ -1575,6 +1749,7 @@ bool start(VkInstance instance, VkPhysicalDevice physical, VkDevice device, std:
     std::lock_guard<std::mutex> lock(s.menu_mutex);
     s.menu = std::make_unique<menu::Menu>(values);
     s.stereo = settings.stereo;
+    s.all_cameras_3d = settings.all_cameras_3d;
     s.fov_correction = settings.fov_correction;
   }
   s.stop = false;
@@ -1589,16 +1764,18 @@ bool start(VkInstance instance, VkPhysicalDevice physical, VkDevice device, std:
   s.pose_lead_ms = settings.pose_lead_ms;
   s.eye_render = static_cast<int>(settings.eye_render);
   s.pacing = static_cast<int>(settings.pacing);
+  s.window_rate = static_cast<int>(settings.window);
   // The render resolution follows SteamVR's setting only (2026-11-27): an F2 percentage on top of it fought it, and its live
   // changes overloaded the GPU (vr_resolution_change.hpp). A percentage saved in vr.ini before is left out.
   s.render_percent = 100;
+  s.render_cap = static_cast<std::uint32_t>(settings.resolution_max);
   if (settings.render_scale != 100) {
     std::fprintf(stderr, "[vr] GT4_VR_RENDER_SCALE=%d in vr.ini is no longer used: the render resolution follows SteamVR's own "
                          "setting (SteamVR > Settings > Video)\n", settings.render_scale);
   }
   s.hud_mode = static_cast<int>(settings.hud);
   s.hud_distance_m = settings.hud_distance_m;
-  s.hud_size = settings.hud_size;
+  s.hud_width_m = settings.hud_width_m;
   s.hud_x_m = settings.hud_x_m;
   s.hud_y_m = settings.hud_y_m;
   s.shake_on = settings.shake;
@@ -1611,6 +1788,7 @@ bool start(VkInstance instance, VkPhysicalDevice physical, VkDevice device, std:
   s.shake_corner = settings.shake_corner;
   s.shake_cabin = settings.shake_cabin;
   std::fprintf(stderr, "[vr] headset pacing: %s\n", settings.pacing == Pacing::game ? "follows the game (SteamVR throttles)" : "every refresh");
+  s.thread_done = false;
   s.thread = std::thread(frame_loop);
   // A window closed in the game ends the process without the renderer's own shutdown (which calls stop()): the VR thread must
   // be joined before the state's destructor runs, or a joinable std::thread ends the process with std::terminate (exit code
@@ -1619,7 +1797,18 @@ bool start(VkInstance instance, VkPhysicalDevice physical, VkDevice device, std:
     State &state_now = state();
     if (state_now.thread.joinable()) {
       state_now.stop = true;
-      state_now.thread.join();
+      // SteamVR can hang a call the thread is in: wait up to 3 s, then close anyway. A joinable std::thread left at static
+      // destruction would std::terminate with an error code, so the process ends here instead.
+      for (int waited_ms = 0; waited_ms < 3000 && !state_now.thread_done; waited_ms += 10) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      if (state_now.thread_done) {
+        state_now.thread.join();
+      } else {
+        std::fprintf(stderr, "[vr] the VR thread did not end within 3 s (SteamVR not answering); the game closes anyway\n");
+        std::fflush(stderr);
+        TerminateProcess(GetCurrentProcess(), 0);
+      }
     }
   });
   (void)exit_hook;
@@ -1627,6 +1816,9 @@ bool start(VkInstance instance, VkPhysicalDevice physical, VkDevice device, std:
 }
 
 bool active() { return state().active; }
+bool menu_open() { return state().menu_open.load(); }
+bool all_cameras_3d() { return state().all_cameras_3d.load(std::memory_order_relaxed); }
+WindowRate window_rate() { return static_cast<WindowRate>(state().window_rate.load()); }
 
 void record_menu_in_window(VkCommandBuffer cmd, VkImage target, bool target_is_bgra, std::uint32_t width, std::uint32_t height) {
   State &s = state();
@@ -1684,6 +1876,16 @@ void record_menu_in_window(VkCommandBuffer cmd, VkImage target, bool target_is_b
 
 namespace {
 
+// A picture's image or staging buffer could not be allocated: the first 3 times, then every 600th, a line says so.
+void report_no_picture_memory(std::uint32_t width, std::uint32_t height) {
+  static std::atomic<unsigned> failures{0};
+  const unsigned n = failures.fetch_add(1);
+  if (n < 3 || n % 600 == 0) {
+    std::fprintf(stderr, "[vr] no video memory for the headset's picture (%u x %u); the headset keeps its last picture\n", width,
+                 height);
+  }
+}
+
 // A host-visible buffer of `bytes` for the slot's pictures composed on the CPU (grows only).
 bool ensure_staging(SlotCommands &c, VkDeviceSize bytes) {
   State &s = state();
@@ -1713,6 +1915,89 @@ bool ensure_staging(SlotCommands &c, VkDeviceSize bytes) {
   return true;
 }
 
+// The homography from the unit square (HUD point (s, t), 0..1, t down) to the quad with corners q[0..3] (the HUD's top left, top
+// right, bottom right, bottom left), then inverted: picture point -> homogeneous HUD point, 3 x 3 by rows. False when degenerate.
+bool hud_from_picture(const float q[4][2], float out[9]) {
+  const double x0 = q[0][0], y0 = q[0][1], x1 = q[1][0], y1 = q[1][1], x2 = q[2][0], y2 = q[2][1], x3 = q[3][0], y3 = q[3][1];
+  const double dx1 = x1 - x2, dx2 = x3 - x2, dx3 = x0 - x1 + x2 - x3;
+  const double dy1 = y1 - y2, dy2 = y3 - y2, dy3 = y0 - y1 + y2 - y3;
+  const double den = dx1 * dy2 - dx2 * dy1;
+  if (std::fabs(den) < 1e-12) return false;
+  const double g = (dx3 * dy2 - dx2 * dy3) / den, h = (dx1 * dy3 - dx3 * dy1) / den;
+  // x = (a s + b t + c) / (g s + h t + 1), y = (d s + e t + f) / (g s + h t + 1)
+  const double m[9] = {x1 - x0 + g * x1, x3 - x0 + h * x3, x0, y1 - y0 + g * y1, y3 - y0 + h * y3, y0, g, h, 1.0};
+  const double det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]);
+  if (std::fabs(det) < 1e-12) return false;
+  const double inv[9] = {(m[4] * m[8] - m[5] * m[7]) / det, (m[2] * m[7] - m[1] * m[8]) / det, (m[1] * m[5] - m[2] * m[4]) / det,
+                         (m[5] * m[6] - m[3] * m[8]) / det, (m[0] * m[8] - m[2] * m[6]) / det, (m[2] * m[3] - m[0] * m[5]) / det,
+                         (m[3] * m[7] - m[4] * m[6]) / det, (m[1] * m[6] - m[0] * m[7]) / det, (m[0] * m[4] - m[1] * m[3]) / det};
+  for (int i = 0; i < 9; ++i) out[i] = static_cast<float>(inv[i]);
+  return true;
+}
+
+// How the game window shows the HUD of a head-tracked picture drawn with `pose` (GT4_VR_WINDOW_HUD): 0 as the game drew it (no
+// window pass), 1 taken out only (the headset's HUD is off, or its panel is out of the head's view), 2 taken out and drawn again
+// through `to_hud`. `display_ratio`: the shape the game laid its HUD out for (16:9, or the widened race view's).
+int window_hud_placement(const HeadPose &pose, float display_ratio, float to_hud[9]) {
+  State &s = state();
+  const WindowHud mode = static_cast<WindowHud>(s.window_hud.load());
+  if (!pose.valid || s.window_rate.load() == static_cast<int>(WindowRate::off)) return 0;
+  // The HUD turned off in the headset (GT4_VR_HUD=off) is off in the window too, whichever way the window would show it.
+  if (static_cast<HudMode>(s.hud_mode.load()) == HudMode::off) return 1;
+  if (mode == WindowHud::game) return 0;
+  const float span_x = pose.tan_right - pose.tan_left, span_y = pose.tan_up - pose.tan_down;
+  if (!(span_x > 0.01f) || !(span_y > 0.01f)) return 0;
+  const float hud_ratio = display_ratio > 0.1f ? display_ratio : 16.0f / 9.0f;
+  float q[4][2];
+  if (mode == WindowHud::fit) {
+    // The part of the picture the window shows (hw_gs_backend.cpp record_frame): all of it, or with the fill a band of the window's
+    // shape across its middle. The HUD goes in it whole, at its own shape, centred.
+    const float head_ratio = span_x / span_y;
+    const std::uint32_t ww = s.window_width.load(), wh = s.window_height.load();
+    const float window_ratio = ww != 0 && wh != 0 ? static_cast<float>(ww) / static_cast<float>(wh) : 0.0f;
+    const bool fill = s.window_fill.load() && window_ratio > head_ratio;
+    const float keep = fill ? head_ratio / window_ratio : 1.0f;
+    const float shown_ratio = fill ? window_ratio : head_ratio;
+    const float hw = hud_ratio >= shown_ratio ? 1.0f : hud_ratio / shown_ratio;
+    const float hh = hud_ratio >= shown_ratio ? shown_ratio / hud_ratio : 1.0f;
+    const float x0 = 0.5f * (1.0f - hw), x1 = x0 + hw;
+    const float y0 = 0.5f * (1.0f - keep) + 0.5f * (1.0f - hh) * keep, y1 = y0 + hh * keep;
+    const float rect[4][2] = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}};
+    std::memcpy(q, rect, sizeof q);
+  } else {
+    // The headset's HUD panel (the frame loop's hud_layer, in the seat's space) seen from the picture's head pose through its view.
+    const HudMode hud = static_cast<HudMode>(s.hud_mode.load());
+    if (hud == HudMode::picture) return 0;  // the headset shows the HUD as the game drew it
+    const float distance = s.hud_distance_m.load(), width = s.hud_width_m.load();
+    float ratio = hud_ratio;
+    {
+      std::lock_guard<std::mutex> lock(s.pose_mutex);
+      if (s.layout.aspect > 0.0f) ratio = s.layout.aspect;
+    }
+    const XrVector3f centre{s.hud_x_m.load(), s.hud_y_m.load(), -distance};
+    const float length = std::sqrt(centre.x * centre.x + centre.y * centre.y + centre.z * centre.z);
+    if (!(length > 0.01f)) return 1;
+    const XrVector3f to_head{-centre.x / length, -centre.y / length, -centre.z / length};
+    const float yaw = std::atan2(to_head.x, to_head.z);
+    const float pitch = -std::asin(std::clamp(to_head.y, -1.0f, 1.0f));
+    const XrQuaternionf facing = multiply(yaw_quaternion(yaw), XrQuaternionf{std::sin(pitch * 0.5f), 0.0f, 0.0f, std::cos(pitch * 0.5f)});
+    const XrQuaternionf head{pose.orientation[0], pose.orientation[1], pose.orientation[2], pose.orientation[3]};
+    const XrQuaternionf from_seat = conjugate(head);
+    const float half_w = 0.5f * width, half_h = 0.5f * width / ratio;
+    const XrVector3f corners[4] = {{-half_w, half_h, 0.0f}, {half_w, half_h, 0.0f}, {half_w, -half_h, 0.0f}, {-half_w, -half_h, 0.0f}};
+    for (int i = 0; i < 4; ++i) {
+      const XrVector3f on_seat = rotate(facing, corners[i]);
+      const XrVector3f v = rotate(from_seat, {centre.x + on_seat.x - pose.position[0], centre.y + on_seat.y - pose.position[1],
+                                              centre.z + on_seat.z - pose.position[2]});
+      if (v.z > -0.05f) return 1;  // a corner beside or behind the head: the panel is out of this view
+      const float tx = v.x / -v.z, ty = v.y / -v.z;
+      q[i][0] = (tx - pose.tan_left) / span_x;
+      q[i][1] = (pose.tan_up - ty) / span_y;
+    }
+  }
+  return hud_from_picture(q, to_hud) ? 2 : 1;
+}
+
 void record_picture(VkCommandBuffer cmd, std::uint32_t slot, VkImage picture, const std::uint32_t *pixels, std::uint32_t width,
                     std::uint32_t height, float display_ratio, VkImage scene_depth, std::uint32_t depth_width,
                     std::uint32_t depth_height, const NearLayers *near_layers) {
@@ -1720,7 +2005,10 @@ void record_picture(VkCommandBuffer cmd, std::uint32_t slot, VkImage picture, co
   SlotImage &target = s.slots[slot];
   target.written = false;
   const bool same_image = target.image != VK_NULL_HANDLE && target.width == width && target.height == height;
-  if (!ensure_slot(target, width, height)) return;
+  if (!ensure_slot(target, width, height)) {
+    report_no_picture_memory(width, height);
+    return;
+  }
   // A new slot image (the picture's size changed: a camera switch) may get the old one's handle back from the driver, so the eye
   // pass's view of the old image is dropped here rather than matched by handle (a stale view read freed memory: device lost).
   // Nothing uses this slot now: deliver_picture waited for its delivery and its show.
@@ -1791,7 +2079,11 @@ void record_picture(VkCommandBuffer cmd, std::uint32_t slot, VkImage picture, co
   } else {
     SlotCommands &c = s.commands[slot];
     const VkDeviceSize bytes = VkDeviceSize{width} * height * 4;
-    if (pixels == nullptr || !ensure_staging(c, bytes)) return;
+    if (pixels == nullptr) return;
+    if (!ensure_staging(c, bytes)) {
+      report_no_picture_memory(width, height);
+      return;
+    }
     std::memcpy(c.staging_mapped, pixels, static_cast<std::size_t>(bytes));
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -1819,13 +2111,21 @@ void record_picture(VkCommandBuffer cmd, std::uint32_t slot, VkImage picture, co
       if (target.depth_copied && near_layers != nullptr && near_layers->hud_pre != VK_NULL_HANDLE &&
           near_layers->hud_final != VK_NULL_HANDLE) {
         stereo::record_hud_copy(s.stereo_pass, cmd, slot, near_layers->hud_width, near_layers->hud_height, near_layers->hud_pre,
-                                near_layers->hud_final);
+                                near_layers->hud_final, near_layers->hud_layers, near_layers->hud_scene);
+        // The game window's picture with its own HUD (GT4_VR_WINDOW_HUD), from the slot's copies just made.
+        float to_hud[9] = {};
+        const int placement = window_hud_placement(target.pose, target.display_ratio, to_hud);
+        if (placement != 0) {
+          s.window_picture = stereo::record_window(s.stereo_pass, cmd, slot, target.image, width, height, placement == 2, to_hud);
+        }
       }
       const bool with_eyes = target.depth_copied && near_layers != nullptr && near_layers->count == 3;
       if (with_eyes) {
         stereo::record_near_copy(s.stereo_pass, cmd, slot, near_layers->width, near_layers->height, near_layers->colour,
                                  near_layers->depth);
       }
+      // The rear-view mirror the eye images left out (single-pass stereo): shown from the picture, with the HUD.
+      stereo::set_overlay(s.stereo_pass, slot, with_eyes ? near_layers->overlay : nullptr);
       // Diagnostic: head-tracked pictures that carried the eye passes (each eye its own render) and those that did not.
       static std::uint64_t pictures = 0, pictures_with_eyes = 0;
       ++pictures;
@@ -1843,43 +2143,106 @@ void record_picture(VkCommandBuffer cmd, std::uint32_t slot, VkImage picture, co
 void deliver_picture(VkImage picture, const std::uint32_t *pixels, std::uint32_t width, std::uint32_t height, float display_ratio,
                      VkImage scene_depth, std::uint32_t depth_width, std::uint32_t depth_height, const NearLayers *near_layers) {
   State &s = state();
+  s.window_picture = VK_NULL_HANDLE;
   if (!s.active || width == 0 || height == 0 || (picture == VK_NULL_HANDLE && pixels == nullptr)) return;
+  // 2026-12-03: where one delivery waits (renderer thread only). Every 60 s a summary; at once a line (at most 10 a minute) when one
+  // delivery waited over 8 ms in all.
+  static struct {
+    std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now(), limit_since = since;
+    std::uint64_t pictures = 0;
+    int limit_printed = 0;
+    WaitStat slot, show_fence, deliver_fence, submit;
+  } dv;
+  double w_slot = 0.0, w_show = 0.0, w_deliver = 0.0, w_submit = 0.0;
+  const auto report = [&] {
+    const double total = w_slot + w_show + w_deliver + w_submit;
+    const auto now = std::chrono::steady_clock::now();
+    ++dv.pictures;
+    dv.slot.add(w_slot);
+    dv.show_fence.add(w_show);
+    dv.deliver_fence.add(w_deliver);
+    dv.submit.add(w_submit);
+    if (total > 8.0) {
+      if (now - dv.limit_since >= std::chrono::seconds(60)) {
+        dv.limit_since = now;
+        dv.limit_printed = 0;
+      }
+      if (dv.limit_printed++ < 10) {
+        const char *biggest = "slot wait";
+        double big = w_slot;
+        if (w_show > big) big = w_show, biggest = "show fence";
+        if (w_deliver > big) big = w_deliver, biggest = "deliver fence";
+        if (w_submit > big) big = w_submit, biggest = "queue lock + submit";
+        std::fprintf(stderr, "[vrdeliver] slow delivery %.1f ms, mostly %s %.1f ms (slot %.1f, show fence %.1f, deliver fence %.1f, submit %.1f)\n",
+                     total, biggest, big, w_slot, w_show, w_deliver, w_submit);
+      }
+    }
+    if (now - dv.since >= std::chrono::seconds(60)) {
+      std::fprintf(stderr,
+                   "[vrdeliver] %llu pictures in %.0f s: slot wait %.2f/%.1f, show fence %.2f/%.1f, deliver fence %.2f/%.1f, submit %.2f/%.1f "
+                   "(avg/max ms)\n",
+                   static_cast<unsigned long long>(dv.pictures), std::chrono::duration<double>(now - dv.since).count(), dv.slot.avg(),
+                   dv.slot.worst, dv.show_fence.avg(), dv.show_fence.worst, dv.deliver_fence.avg(), dv.deliver_fence.worst,
+                   dv.submit.avg(), dv.submit.worst);
+      dv.since = now;
+      dv.pictures = 0;
+      dv.slot.clear();
+      dv.show_fence.clear();
+      dv.deliver_fence.clear();
+      dv.submit.clear();
+    }
+  };
   std::uint32_t slot = 0;
   {
-    // The next slot: the VR thread no longer chooses it (number 0) and finishes reading it first.
+    // The next slot: the VR thread no longer chooses it (number 0) and finishes reading it first. The slot the VR thread is
+    // showing now (at most one: the show is its own) is passed over, so a show waiting on SteamVR's compositor does not hold up
+    // the game. The wait below stays as a guard (with number 0, set under this lock, no show can start on the chosen slot).
     std::unique_lock<std::mutex> lock(s.picture_mutex);
     slot = s.next_slot;
+    if (s.slots[slot].reading) slot = (slot + 1) % kSlots;
     s.next_slot = (slot + 1) % kSlots;
     s.slots[slot].number = 0;
+    const auto t0 = std::chrono::steady_clock::now();
     s.picture_changed.wait(lock, [&] { return !s.slots[slot].reading; });
+    w_slot = ms_since(t0);
   }
   SlotCommands &c = s.commands[slot];
   if (c.show_submitted) {
+    const auto t0 = std::chrono::steady_clock::now();
     vkWaitForFences(s.device, 1, &c.show_fence, VK_TRUE, UINT64_MAX);
+    w_show = ms_since(t0);
     c.show_submitted = false;
   }
+  const auto deliver_wait = std::chrono::steady_clock::now();
   vkWaitForFences(s.device, 1, &c.deliver_fence, VK_TRUE, UINT64_MAX);
+  w_deliver = ms_since(deliver_wait);
   vkResetCommandBuffer(c.deliver, 0);
   VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   vkBeginCommandBuffer(c.deliver, &begin);
   record_picture(c.deliver, slot, picture, pixels, width, height, display_ratio, scene_depth, depth_width, depth_height, near_layers);
   vkEndCommandBuffer(c.deliver);
-  if (!s.slots[slot].written) return;  // nothing recorded worth showing (the fence stays signalled)
+  if (!s.slots[slot].written) {  // nothing recorded worth showing (the fence stays signalled)
+    report();
+    return;
+  }
   vkResetFences(s.device, 1, &c.deliver_fence);
   VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   submit.commandBufferCount = 1;
   submit.pCommandBuffers = &c.deliver;
   {
+    const auto t0 = std::chrono::steady_clock::now();
     std::unique_lock<std::mutex> queue_lock;
     if (s.draw_queue_mutex != nullptr) queue_lock = std::unique_lock<std::mutex>(*s.draw_queue_mutex);
     vkQueueSubmit(s.draw_queue, 1, &submit, c.deliver_fence);
+    w_submit = ms_since(t0);
   }
   {
     std::lock_guard<std::mutex> lock(s.picture_mutex);
     s.slots[slot].number = ++s.delivered;
   }
   s.picture_changed.notify_all();
+  report();
 }
 
 namespace {
@@ -1892,6 +2255,10 @@ bool ensure_eyes_locked(std::uint32_t width, std::uint32_t height) {
     vkQueueWaitIdle(s.queue);  // the caller holds the queue lock
     xrDestroySwapchain(s.eyes);
     s.eyes = XR_NULL_HANDLE;
+    if (s.stereo_pass != nullptr) {  // the pass cached views of the old images; the queue is idle, so none is in use
+      std::lock_guard<std::mutex> stereo_lock(s.stereo_mutex);
+      stereo::forget_targets(s.stereo_pass);
+    }
     s.eyes_has_picture = false;  // the frame loop (also under the queue lock) shows nothing until the new one has a picture
   }
   width = std::max(width, s.eyes_width);
@@ -1905,7 +2272,29 @@ bool ensure_eyes_locked(std::uint32_t width, std::uint32_t height) {
   info.faceCount = 1;
   info.arraySize = 1;
   info.mipCount = 1;
-  if (!xr_ok(xrCreateSwapchain(s.session, &info, &s.eyes), "xrCreateSwapchain (eyes)")) return false;
+  // 2026-12-03: first with storage use (the eye pass writes the images as storage images, through a UNORM view of the sRGB format),
+  // else as before. GT4_VR_EYE_STORAGE=0 never tries it.
+  static const bool try_storage = [] {
+    const char *v = std::getenv("GT4_VR_EYE_STORAGE");
+    return !(v && std::atoi(v) == 0);
+  }();
+  bool created = false;
+  if (try_storage) {
+    info.usageFlags |= XR_SWAPCHAIN_USAGE_UNORDERED_ACCESS_BIT | XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT;
+    created = XR_SUCCEEDED(xrCreateSwapchain(s.session, &info, &s.eyes));
+    if (!created) {
+      s.eyes = XR_NULL_HANDLE;
+      info.usageFlags = XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+    }
+  }
+  s.eyes_storage = created;
+  if (!created && !xr_ok(xrCreateSwapchain(s.session, &info, &s.eyes), "xrCreateSwapchain (eyes)")) return false;
+  static bool storage_logged = false;
+  if (!storage_logged) {
+    storage_logged = true;
+    std::fprintf(stderr, "[vr] eyes swapchain usage: %s\n",
+                 s.eyes_storage ? "with storage (unordered access + mutable format)" : "without storage (copy/colour only)");
+  }
   std::uint32_t count = 0;
   xrEnumerateSwapchainImages(s.eyes, 0, &count, nullptr);
   s.eyes_images.assign(count, XrSwapchainImageVulkan2KHR{XR_TYPE_SWAPCHAIN_IMAGE_VULKAN2_KHR});
@@ -1963,9 +2352,9 @@ bool record_show_eyes(VkCommandBuffer cmd, std::uint32_t slot, const SlotImage &
     if (!ensure_eyes_locked(2 * eye_width, eye_height)) return false;
     if (XR_FAILED(xrAcquireSwapchainImage(s.eyes, nullptr, &index))) return false;
   }
-  XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-  wait.timeout = XR_INFINITE_DURATION;
-  const bool waited = XR_SUCCEEDED(xrWaitSwapchainImage(s.eyes, &wait));
+  const auto image_wait = std::chrono::steady_clock::now();
+  const bool waited = wait_swapchain_image(s.eyes) == XR_SUCCESS;
+  g_show_image.add(ms_since(image_wait));
   stereo::Parameters parameters;
   {
     static const int debug = [] { const char *v = std::getenv("GT4_VR_DEBUG"); return v ? std::atoi(v) : 0; }();
@@ -1986,6 +2375,16 @@ bool record_show_eyes(VkCommandBuffer cmd, std::uint32_t slot, const SlotImage &
   // The HUD: left in the eyes (HudMode::picture), or out of them and, as a panel (HudMode::quad), into its own swapchain.
   const HudMode hud_mode = static_cast<HudMode>(s.hud_mode.load());
   parameters.hud_out = hud_mode != HudMode::picture ? 1 : 0;
+  {
+    // The rear-view mirror on the HUD panel: the game draws it for a 4:3 screen and a wider one stretches it (as the game's own
+    // HUD is drawn narrower by the same share): the shader narrows it to 4/3 over the panel's aspect of its 4:3 width.
+    float ratio = s.picture_ratio;
+    {
+      std::lock_guard<std::mutex> lock(s.pose_mutex);
+      if (s.layout.aspect > 0.0f) ratio = s.layout.aspect;
+    }
+    parameters.overlay_squeeze = ratio > 1.34f ? std::clamp((4.0f / 3.0f) / ratio, 0.25f, 1.0f) : 1.0f;
+  }
   VkImage hud_target = VK_NULL_HANDLE;
   std::uint32_t hud_index = 0;
   if (waited && hud_mode == HudMode::quad) {
@@ -1996,15 +2395,14 @@ bool record_show_eyes(VkCommandBuffer cmd, std::uint32_t slot, const SlotImage &
       acquired = ensure_hud_locked(source.width, source.height) && XR_SUCCEEDED(xrAcquireSwapchainImage(s.hud, nullptr, &hud_index));
     }
     if (acquired) {
-      XrSwapchainImageWaitInfo hud_wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-      hud_wait.timeout = XR_INFINITE_DURATION;
       s.hud_acquired = true;
-      if (XR_SUCCEEDED(xrWaitSwapchainImage(s.hud, &hud_wait))) hud_target = s.hud_images[hud_index].image;
+      if (wait_swapchain_image(s.hud) == XR_SUCCESS) hud_target = s.hud_images[hud_index].image;
     }
   }
   bool recorded = false, hud_written = false;
   if (waited) {
     std::lock_guard<std::mutex> stereo_lock(s.stereo_mutex);
+    parameters.target_storage = s.eyes_storage ? 1 : 0;
     recorded = stereo::record_eyes(s.stereo_pass, cmd, slot, source.image, source.width, source.height, s.eyes_images[index].image,
                                    parameters, hud_target, &hud_written, eye_width, eye_height);
   }
@@ -2064,9 +2462,11 @@ bool record_show(VkCommandBuffer cmd, std::uint32_t slot) {
   }
   // Outside the locks: the frame loop must be able to end its frames (and the compositor to give images back) meanwhile.
   // Only this thread replaces the swapchain, so it stays valid here.
-  XrSwapchainImageWaitInfo wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-  wait.timeout = XR_INFINITE_DURATION;  // the compositor gives an image back within a refresh or two
-  if (XR_FAILED(xrWaitSwapchainImage(s.screen, &wait))) {
+  // The compositor gives an image back within a refresh or two; if it does not, the wait ends when s.stop is set.
+  const auto screen_wait = std::chrono::steady_clock::now();
+  const XrResult screen_ready = wait_swapchain_image(s.screen);
+  g_show_image.add(ms_since(screen_wait));
+  if (screen_ready != XR_SUCCESS) {
     std::lock_guard<std::mutex> queue(*s.queue_mutex);
     xrReleaseSwapchainImage(s.screen, nullptr);
     return false;
@@ -2153,7 +2553,9 @@ bool show_newest(bool wait_for_new) {
       return slot >= 0;
     };
     if (!newest() && wait_for_new) {
+      const auto t0 = std::chrono::steady_clock::now();
       s.picture_changed.wait_for(lock, std::chrono::milliseconds(50), [&] { return s.render_paused || newest(); });
+      g_show_new.add(ms_since(t0));
     }
     // Paused meanwhile: no show starts once pause_rendering set it (both under picture_mutex, so a show either started before, and
     // the pause waits for it, or does not start).
@@ -2163,9 +2565,14 @@ bool show_newest(bool wait_for_new) {
   SlotCommands &c = s.commands[slot];
   bool shown = false;
   // The delivery's copy is complete before the presentation queue reads the picture (a copy: well under a millisecond).
-  if (vkWaitForFences(s.device, 1, &c.deliver_fence, VK_TRUE, 100'000'000) == VK_SUCCESS) {
+  const auto deliver_wait = std::chrono::steady_clock::now();
+  const VkResult deliver_done = vkWaitForFences(s.device, 1, &c.deliver_fence, VK_TRUE, 100'000'000);
+  g_show_deliver_fence.add(ms_since(deliver_wait));
+  if (deliver_done == VK_SUCCESS) {
     if (c.show_submitted) {
+      const auto show_wait = std::chrono::steady_clock::now();
       vkWaitForFences(s.device, 1, &c.show_fence, VK_TRUE, UINT64_MAX);
+      g_show_show_fence.add(ms_since(show_wait));
       c.show_submitted = false;
     }
     vkResetCommandBuffer(c.show, 0);
@@ -2232,6 +2639,17 @@ bool window_fills_width() {
   return s.active && s.window_fill.load();
 }
 
+void note_window_size(std::uint32_t width, std::uint32_t height) {
+  State &s = state();
+  s.window_width = width;
+  s.window_height = height;
+}
+
+VkImage window_picture() {
+  const State &s = state();
+  return s.active ? s.window_picture : VK_NULL_HANDLE;
+}
+
 float fov_correction() { return state().fov_correction.load(); }
 
 float world_scale() { return state().world_scale.load(); }
@@ -2276,11 +2694,17 @@ std::uint32_t headset_multiplier(int percent, std::uint32_t ceiling) {
   return render_multiplier(width, height, percent, multiplier_limit(ceiling));
 }
 
-// The F2 menu's numbers: the multiplier at 100 % (SteamVR's resolution), the one in use, the largest and the picture they multiply.
+// A multiplier within vr.ini's largest one (GT4_VR_RESOLUTION; 0 is "match": none).
+std::uint32_t within_resolution_max(std::uint32_t multiplier) {
+  const std::uint32_t cap = state().render_cap.load();
+  return cap != 0 && multiplier > cap ? cap : multiplier;
+}
+
+// The F2 menu's numbers: the multiplier at 100 % (SteamVR's resolution, within vr.ini's largest), the one in use, the largest and the picture they multiply.
 void update_menu_render() {
   State &s = state();
   const std::uint32_t ceiling = std::max<std::uint32_t>(s.render_ceiling.load(), 1u);
-  const std::uint32_t headset = headset_multiplier(100, ceiling);
+  const std::uint32_t headset = within_resolution_max(headset_multiplier(100, ceiling));
   std::lock_guard<std::mutex> lock(s.menu_mutex);
   if (s.menu) {
     const std::uint32_t picture_width = s.headset_picture_width.load();
@@ -2289,6 +2713,7 @@ void update_menu_render() {
     s.menu->set_render(headset, s.multiplier_now.load(), multiplier_limit(ceiling), s.native_width.load(), s.native_height.load(),
                        picture_width, picture_height, s.asked_width.load(), s.asked_height.load());
     s.menu->set_render_change(s.resolution_changing.load(), s.resolution_too_heavy.load(), s.views_change_supported.load());
+    s.menu->set_render_cap(s.render_cap.load());
   }
   ++s.menu_version;  // the panel shows the new numbers
 }
@@ -2305,7 +2730,7 @@ std::uint32_t choose_render_multiplier(std::uint32_t launcher_scale, std::uint32
   while ((s.headset_picture_width.load() == 0 || s.view_ratio.load() <= 0.0f) && std::chrono::steady_clock::now() < until) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
-  const std::uint32_t chosen = headset_multiplier(percent, ceiling);
+  const std::uint32_t chosen = within_resolution_max(headset_multiplier(percent, ceiling));
   if (chosen == 0) {
     std::fprintf(stderr, "[vr] render resolution: the headset's picture size is not known yet; the launcher's %ux until it is\n",
                  launcher_scale);
@@ -2322,7 +2747,7 @@ std::uint32_t wanted_render_multiplier(std::uint32_t launcher_scale, std::uint32
   if (!s.active) return 0;
   s.render_ceiling = ceiling;
   (void)launcher_scale;  // the launcher's multiplier counts only at start, before the headset's size is known
-  return headset_multiplier(s.render_percent.load(), ceiling);
+  return within_resolution_max(headset_multiplier(s.render_percent.load(), ceiling));
 }
 
 void note_render_multiplier(std::uint32_t multiplier, std::uint32_t native_width, std::uint32_t native_height) {
@@ -2512,6 +2937,7 @@ void apply_graphics(const menu::Values &values) {
   tuning::mip_groups_tint.store(values.groups_tint ? 1 : 0);
   tuning::clear_windows.store(values.clear_windows ? 1 : 0);
   state().window_fill = values.window_fill;
+  state().window_hud = static_cast<int>(values.window_hud);
   const int samples = menu::kAnisoChoices[values.aniso_choice];
   tuning::aniso_log2.store(samples >= 16 ? 4 : samples >= 8 ? 3 : samples >= 4 ? 2 : samples >= 2 ? 1 : 0);
 }
@@ -2524,6 +2950,7 @@ Settings settings_from_menu(const menu::Values &values) {
   out.screen_curve = values.curve;
   out.screen_aspect = menu::kAspectChoices[values.aspect_choice].ratio;
   out.stereo = values.stereo;
+  out.all_cameras_3d = values.all_cameras_3d;
   out.world_scale = values.world_scale;
   out.pose_lead_ms = values.pose_lead_ms;
   out.eye_render = values.eye_render;
@@ -2534,12 +2961,14 @@ Settings settings_from_menu(const menu::Values &values) {
   out.mip_groups_tint = values.groups_tint ? 1 : 0;
   out.clear_windows = values.clear_windows;
   out.window_fill = values.window_fill;
+  out.window_hud = values.window_hud;
   out.aniso = menu::kAnisoChoices[values.aniso_choice];
   out.render_scale = values.render_scale;
   out.pacing = values.pacing;
+  out.window = values.window;
   out.hud = values.hud;
   out.hud_distance_m = values.hud_distance_m;
-  out.hud_size = values.hud_size;
+  out.hud_width_m = values.hud_width_m;
   out.hud_x_m = values.hud_x_m;
   out.hud_y_m = values.hud_y_m;
   out.shake = values.shake;
@@ -2574,7 +3003,7 @@ bool calibration_input(std::uint16_t pressed_buttons, bool f2_pressed) {
   const std::uint16_t fresh = static_cast<std::uint16_t>(pressed_buttons & ~s.calibrate_held);
   s.calibrate_held = pressed_buttons;
   // The keys are read without the window's focus (the player wears the headset), as F2 is.
-  const auto down = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
+  const auto down = [](int key) { return hotkeys::down(key); };
   std::uint32_t keys = 0;
   // Two sets (owner, 2026-11-25): W/S A/D E/Q, and I/K J/L O/U for a keyboard whose left-hand keys drive the car.
   if (down('W') || down('I')) keys |= menu::kCalForward;
@@ -2625,9 +3054,12 @@ void save_menu_values(const Settings &values) {
     std::fprintf(stderr, "[vr] menu values not saved (no GT4_VR_CONFIG_FILE in this start)\n");
     return;
   }
-  std::ofstream file(path, std::ios::binary | std::ios::trunc);
-  file << config_file_text(values);
-  std::fprintf(stderr, "[vr] menu values saved to %s\n", path);
+  std::string error;
+  if (write_config_file(path, config_file_text(values), error)) {
+    std::fprintf(stderr, "[vr] menu values saved to %s\n", path);
+  } else {
+    std::fprintf(stderr, "[vr] menu values NOT saved to %s: %s\n", path, error.c_str());
+  }
 }
 
 }  // namespace
@@ -2636,7 +3068,7 @@ bool handle_menu_input(std::uint16_t pressed_buttons) {
   State &s = state();
   if (!s.active) return false;
   // F2 toggles the menu without the window's focus (the player wears the headset).
-  const bool f2_down = (GetAsyncKeyState(VK_F2) & 0x8000) != 0;
+  const bool f2_down = hotkeys::down(VK_F2);
   const bool f2_pressed = f2_down && !s.f2_was_down;
   s.f2_was_down = f2_down;
 
@@ -2656,6 +3088,10 @@ bool handle_menu_input(std::uint16_t pressed_buttons) {
     change = s.menu->vblank(pressed_buttons);
   }
   const Settings values = settings_from_menu(s.menu->values());
+  if (s.all_cameras_3d.load() != values.all_cameras_3d) {
+    s.all_cameras_3d = values.all_cameras_3d;  // live: the next race frame
+    std::fprintf(stderr, "[vr] other race cameras: %s\n", values.all_cameras_3d ? "3D, head-tracked" : "2D screen");
+  }
   if (s.world_scale.load() != values.world_scale) s.world_scale_changed = true;
   s.world_scale = values.world_scale;  // live: the next race frame and eye pass use it
   s.pose_lead_ms = values.pose_lead_ms;  // live: the next headset frame's head uses it
@@ -2673,7 +3109,7 @@ bool handle_menu_input(std::uint16_t pressed_buttons) {
     case menu::Change::hud:
       s.hud_mode = static_cast<int>(values.hud);  // live: the next picture and headset frame use them
       s.hud_distance_m = values.hud_distance_m;
-      s.hud_size = values.hud_size;
+      s.hud_width_m = values.hud_width_m;
       s.hud_x_m = values.hud_x_m;
       s.hud_y_m = values.hud_y_m;
       break;
@@ -2691,6 +3127,11 @@ bool handle_menu_input(std::uint16_t pressed_buttons) {
     case menu::Change::pacing:
       s.pacing = static_cast<int>(values.pacing);
       std::fprintf(stderr, "[vr] headset pacing: %s\n", values.pacing == Pacing::game ? "follows the game" : "every refresh");
+      break;
+    case menu::Change::window:
+      s.window_rate = static_cast<int>(values.window);
+      std::fprintf(stderr, "[vr] desktop window: %s while in VR\n",
+                   values.window == WindowRate::game ? "every game frame" : values.window == WindowRate::half ? "30 Hz" : "off");
       break;
     case menu::Change::calibrate:
       s.calibrate_held = pressed_buttons;  // the Cross that chose it is not the one that ends it
@@ -2757,6 +3198,10 @@ void stop() {
     s.deliver_pool = s.show_pool = VK_NULL_HANDLE;
     destroy_panel();
     destroy_telemetry();
+    if (s.stereo_pass != nullptr) {  // the device is idle (above), so no pass still uses the eye images
+      std::lock_guard<std::mutex> stereo_lock(s.stereo_mutex);
+      stereo::forget_targets(s.stereo_pass);
+    }
     stereo::destroy(s.stereo_pass);
     s.stereo_pass = nullptr;
     if (s.eyes != XR_NULL_HANDLE) xrDestroySwapchain(s.eyes);

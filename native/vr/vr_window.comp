@@ -1,0 +1,111 @@
+#version 450
+// PC VR: the game window's picture with its own HUD (GT4_VR_WINDOW_HUD, settings.hpp WindowHud; 2026-12-04).
+//
+// The head-tracked picture has the HUD the game drew over it, laid out for a 16:9 screen but squeezed into the headset's nearly
+// square view, and the window's fill cuts its top and bottom. This pass takes that HUD out (the display buffer as it was just before
+// the HUD, `scene`) and draws the HUD again through a homography: from a picture point (0..1, y down) to a HUD point (0..1). The
+// homography places the HUD whole in the part of the picture the window shows (fit), or where the headset shows its HUD panel.
+//
+// The HUD itself is the renderer's HUD layers (vr_stereo.comp hud_layer_pixel): drawn on its own over black (its colour, already
+// multiplied by its cover) and over white (that plus what it lets through).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba8) uniform readonly image2D picture;     // the picture as delivered (W x H)
+layout(set = 0, binding = 1, r32ui) uniform readonly uimage2D hud_white;  // the HUD over white (PSMCT16 words, Hw x Hh)
+layout(set = 0, binding = 2, r32ui) uniform readonly uimage2D hud_black;  // the HUD over black
+layout(set = 0, binding = 3, r32ui) uniform readonly uimage2D scene;      // the display buffer before the HUD (has_scene)
+layout(set = 0, binding = 4, rgba8) uniform writeonly image2D window_out; // the window's picture (W x H)
+
+layout(push_constant) uniform Constants {
+  int width;      // W
+  int height;     // H
+  int hud_width;  // Hw
+  int hud_height; // Hh
+  int has_scene;  // 1: `scene` holds this frame's picture without the HUD
+  int draw_hud;   // 1: the HUD is drawn again through `to_hud` (0: only taken out)
+  int pad0;
+  int pad1;
+  vec4 row0;      // to_hud, a 3 x 3 matrix by rows (xyz): (u, v, 1) of the picture -> homogeneous HUD point
+  vec4 row1;
+  vec4 row2;
+} c;
+
+const uint kWhite = 0x7FFFu;
+
+vec3 ct16(uint word) {
+  return vec3(float(word & 31u), float((word >> 5) & 31u), float((word >> 10) & 31u)) / 31.0;
+}
+
+bool hud_at(ivec2 h) {
+  return (imageLoad(hud_white, h).r & 0x7FFFu) != kWhite || (imageLoad(hud_black, h).r & 0x7FFFu) != 0u;
+}
+
+// The HUD at HUD pixel h: premultiplied colour and cover.
+vec4 hud_texel(ivec2 h) {
+  const uint white_word = imageLoad(hud_white, h).r & 0x7FFFu, black_word = imageLoad(hud_black, h).r & 0x7FFFu;
+  if (white_word == kWhite && black_word == 0u) return vec4(0.0);
+  const vec3 over_black = ct16(black_word), over_white = ct16(white_word);
+  const vec3 through = clamp(over_white - over_black, 0.0, 1.0);
+  const float cover = clamp(1.0 - (through.r + through.g + through.b) / 3.0, 0.0, 1.0);
+  return vec4(over_black, cover);
+}
+
+// Bilinear at a HUD point in HUD pixels (premultiplied, so the plain average is right).
+vec4 hud_bilinear(vec2 p) {
+  const vec2 q = clamp(p - 0.5, vec2(0.0), vec2(float(c.hud_width) - 1.001, float(c.hud_height) - 1.001));
+  const ivec2 a = ivec2(q);
+  const vec2 t = q - vec2(a);
+  const ivec2 b = min(a + 1, ivec2(c.hud_width - 1, c.hud_height - 1));
+  return mix(mix(hud_texel(a), hud_texel(ivec2(b.x, a.y)), t.x), mix(hud_texel(ivec2(a.x, b.y)), hud_texel(b), t.x), t.y);
+}
+
+// The HUD point (0..1) of a picture point, or a point outside when it is behind.
+vec2 to_hud(vec2 uv) {
+  const vec3 p = vec3(uv, 1.0);
+  const vec3 r = vec3(dot(c.row0.xyz, p), dot(c.row1.xyz, p), dot(c.row2.xyz, p));
+  if (r.z <= 1e-6) return vec2(-1.0);
+  return r.xy / r.z;
+}
+
+void main() {
+  const ivec2 x = ivec2(gl_GlobalInvocationID.xy);
+  if (x.x >= c.width || x.y >= c.height) return;
+  const vec2 size = vec2(c.width, c.height);
+  const vec2 uv = (vec2(x) + 0.5) / size;
+  const vec2 hud_size = vec2(c.hud_width, c.hud_height);
+  vec4 colour = imageLoad(picture, x);
+
+  // The HUD out: near the game's HUD (the picture may be smoothed a pixel or two across its edges) the picture is the buffer as it
+  // was before the HUD.
+  if (c.has_scene != 0) {
+    const ivec2 h = clamp(ivec2(uv * hud_size), ivec2(0), ivec2(c.hud_width - 1, c.hud_height - 1));
+    bool near_hud = false;
+    for (int dy = -2; dy <= 2 && !near_hud; dy += 2) {
+      for (int dx = -2; dx <= 2 && !near_hud; dx += 2) {
+        near_hud = hud_at(clamp(h + ivec2(dx, dy), ivec2(0), ivec2(c.hud_width - 1, c.hud_height - 1)));
+      }
+    }
+    if (near_hud) colour = vec4(ct16(imageLoad(scene, h).r), 1.0);
+  }
+
+  // The HUD again, where the window wants it.
+  if (c.draw_hud != 0) {
+    const vec2 t = to_hud(uv);
+    if (all(greaterThanEqual(t, vec2(0.0))) && all(lessThanEqual(t, vec2(1.0)))) {
+      // Where the HUD is drawn smaller than its own pixels (the fit in a small window), four samples over the pixel's footprint.
+      const vec2 step_x = (to_hud(uv + vec2(1.0 / size.x, 0.0)) - t) * hud_size;
+      const vec2 step_y = (to_hud(uv + vec2(0.0, 1.0 / size.y)) - t) * hud_size;
+      const vec2 p = t * hud_size;
+      vec4 hud;
+      if (max(length(step_x), length(step_y)) > 1.5) {
+        hud = 0.25 * (hud_bilinear(p + 0.25 * (-step_x - step_y)) + hud_bilinear(p + 0.25 * (step_x - step_y)) +
+                      hud_bilinear(p + 0.25 * (-step_x + step_y)) + hud_bilinear(p + 0.25 * (step_x + step_y)));
+      } else {
+        hud = hud_bilinear(p);
+      }
+      colour = vec4(hud.rgb + (1.0 - hud.a) * colour.rgb, 1.0);
+    }
+  }
+  imageStore(window_out, x, colour);
+}

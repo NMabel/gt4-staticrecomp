@@ -129,6 +129,10 @@ public:
         if (!threaded_) return gpu_.CopyImage(from, to, x0, y0, x1, y1, error);
         return Post([=, this](std::string &e) { return gpu_.CopyImage(from, to, x0, y0, x1, y1, e); }, error);
     }
+    bool ClearImage(ImageId id, std::uint32_t word, std::string &error) {
+        if (!threaded_) return gpu_.ClearImage(id, word, error);
+        return Post([=, this](std::string &e) { return gpu_.ClearImage(id, word, e); }, error);
+    }
     bool UploadImage(ImageId id, std::uint32_t width, std::uint32_t height, const std::uint32_t *texels, std::string &error) {
         if (!threaded_) return gpu_.UploadImage(id, width, height, texels, error);
         auto copy = std::make_shared<std::vector<std::uint32_t>>(texels, texels + static_cast<std::size_t>(width) * height);

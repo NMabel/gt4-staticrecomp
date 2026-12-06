@@ -450,6 +450,40 @@ private:
     bool stopped_;
 };
 
+// 2026-12-03: the spike log's own stage clock. The PhaseTimes stages above read 0 unless PhaseTimingOn() (a player's session
+// has no GT4_PERF), so every sub-timing in a "[core2] spike" line was 0.0 and only the wall time was real. These timers are
+// kept only around the few coarse entry points and the slow stages (never per primitive): one TSC read each side, and they
+// run whenever the spike log itself is on (GT4_CORE2_SPIKE_MS != 0). Microseconds, summed like PhaseTimes.
+bool SpikeTimingOn() {
+    static const bool on = !std::getenv("GT4_CORE2_SPIKE_MS") || std::atof(std::getenv("GT4_CORE2_SPIKE_MS")) > 0.0;
+    return on;
+}
+
+struct SpikeTimes {
+    // Disjoint top-level entry points of the renderer (they never nest in each other): their sum is the time inside it.
+    double gif = 0, fifo = 0, flush = 0, compose = 0, submit = 0;
+    // Stages inside the ones above (inclusive, they may overlap each other): where the renderer's time went.
+    double readback = 0, texture = 0, replace = 0, targets = 0, upload = 0, patch = 0;
+};
+
+class ScopedSpike {
+public:
+    explicit ScopedSpike(double &field) : field_(field), stopped_(!SpikeTimingOn()), start_(stopped_ ? 0 : __rdtsc()) {}
+    ~ScopedSpike() { Stop(); }
+    void Stop() {
+        if (stopped_) return;
+        stopped_ = true;
+        field_ += static_cast<double>(__rdtsc() - start_) * MicrosecondsPerTick();
+    }
+    ScopedSpike(const ScopedSpike &) = delete;
+    ScopedSpike &operator=(const ScopedSpike &) = delete;
+
+private:
+    double &field_;
+    bool stopped_;
+    std::uint64_t start_;
+};
+
 }  // namespace
 
 struct Renderer::Impl final : public BatchSink, public SyncSink, public TransferSink, public writeback::TextureCacheView {
@@ -465,6 +499,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     Core2Counters stats;
     PhaseClock clock_;
     PhaseTimes &times_ = clock_.inclusive;  // the inclusive stage times (the [core2] ms/vblank line)
+    SpikeTimes spk_;  // always-on (while the spike log is) stage times for the spike line
 
     display::DisplayRegisters displayRegs_;
     std::array<std::uint32_t, 2> previousDby_{};
@@ -635,11 +670,12 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     bool clutMirrorAnyPending_ = false;
     bool clutFromTargetPending_ = false;
     std::uint64_t lastWaitNs_ = 0;
-    // S1: per-VBlank spike log. A VBlank whose GS thread time or wall time passes GT4_CORE2_SPIKE_MS (default 20;
-    // 0 = off) prints what it did, at most GT4_CORE2_SPIKE_LINES (default 40) lines per 600 VBlanks.
+    // S1: per-VBlank spike log. A VBlank whose wall time (or the renderer's measured time) passes GT4_CORE2_SPIKE_MS (default 20;
+    // 0 = off) prints what it did, at most GT4_CORE2_SPIKE_LINES (default 40) lines per 600 VBlanks; the spikes over the
+    // limit are counted and summed up in one line at the end of the window (2026-12-03).
     struct SpikeMark {
         std::chrono::steady_clock::time_point at{};
-        double gif = 0, upload = 0, texture = 0, readback = 0, translate = 0, draw = 0, targets = 0, clut = 0, patch = 0;
+        SpikeTimes t;
         double uploads = 0, swizzleBytes = 0;
         std::uint64_t createdImages = 0, gpuNs = 0, fragments = 0, prims = 0;
         std::uint64_t waitNs = 0, readbacks = 0, downloads = 0, stores = 0, keeps = 0, created = 0, allocated = 0,
@@ -651,18 +687,16 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     std::uint32_t spikeLines_ = 0;
     const double spikeMs_ = std::getenv("GT4_CORE2_SPIKE_MS") ? std::atof(std::getenv("GT4_CORE2_SPIKE_MS")) : 20.0;
     const std::uint32_t spikeLineLimit_ = std::getenv("GT4_CORE2_SPIKE_LINES") ? static_cast<std::uint32_t>(std::atoi(std::getenv("GT4_CORE2_SPIKE_LINES"))) : 40u;
+    // The spikes that were over the line limit in this 600-VBlank window: the summary line's totals (no allocation).
+    static constexpr std::size_t kSpikePhases = 7;  // gif, fifo, flush, compose, submit, gpu_wait, other
+    static constexpr const char *kSpikePhaseNames[kSpikePhases] = {"gif", "fifo", "flush", "compose", "submit", "gpu_wait", "other"};
+    std::uint32_t spikeSuppressed_ = 0;
+    double spikeSuppressedMaxMs_ = 0, spikeSuppressedSumMs_ = 0;
+    std::array<double, kSpikePhases> spikeSuppressedPhaseMs_{};
     SpikeMark TakeSpikeMark() const {
         SpikeMark m;
         m.at = std::chrono::steady_clock::now();
-        m.gif = times_.gif;
-        m.upload = times_.upload;
-        m.texture = times_.texture;
-        m.readback = times_.readback;
-        m.translate = times_.translate;
-        m.draw = times_.draw;
-        m.targets = times_.targets;
-        m.clut = times_.clut;
-        m.patch = times_.patch;
+        m.t = spk_;
         m.uploads = times_.uploads;
         m.swizzleBytes = times_.swizzleBytes;
         m.waitNs = gpu_.StatsSnapshot().waitNs;
@@ -683,25 +717,61 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         m.dirty = stats.dirtyPatches;
         return m;
     }
+    // The summary of the window's spikes that were not printed; called at the end of each 600 VBlanks, then cleared.
+    void PrintSpikeSummary() {
+        if (spikeSuppressed_ != 0) {
+            std::size_t top = 0;
+            for (std::size_t i = 1; i < kSpikePhases; ++i) {
+                if (spikeSuppressedPhaseMs_[i] > spikeSuppressedPhaseMs_[top]) top = i;
+            }
+            const double n = static_cast<double>(spikeSuppressed_);
+            std::fprintf(stderr,
+                         "[core2] spike summary vblank=%llu not_printed=%u max=%.1f avg=%.1f ms; largest phase on average: %s %.1f ms "
+                         "(avg per spike: gif=%.1f fifo=%.1f flush=%.1f compose=%.1f submit=%.1f gpu_wait=%.1f other=%.1f)\n",
+                         static_cast<unsigned long long>(vblanks_), spikeSuppressed_, spikeSuppressedMaxMs_,
+                         spikeSuppressedSumMs_ / n, kSpikePhaseNames[top], spikeSuppressedPhaseMs_[top] / n,
+                         spikeSuppressedPhaseMs_[0] / n, spikeSuppressedPhaseMs_[1] / n, spikeSuppressedPhaseMs_[2] / n,
+                         spikeSuppressedPhaseMs_[3] / n, spikeSuppressedPhaseMs_[4] / n, spikeSuppressedPhaseMs_[5] / n,
+                         spikeSuppressedPhaseMs_[6] / n);
+        }
+        spikeSuppressed_ = 0;
+        spikeSuppressedMaxMs_ = spikeSuppressedSumMs_ = 0;
+        spikeSuppressedPhaseMs_.fill(0.0);
+    }
     void NoteSpike() {
         const SpikeMark now = TakeSpikeMark();
-        if (spikeMs_ > 0.0 && spikeMark_.at.time_since_epoch().count() != 0 && spikeLines_ < spikeLineLimit_) {
+        if (spikeMs_ > 0.0 && spikeMark_.at.time_since_epoch().count() != 0) {
             const SpikeMark &b = spikeMark_;
             const double wall = std::chrono::duration<double, std::milli>(now.at - b.at).count();
-            const double gs = (now.gif - b.gif) / 1000.0;
+            // The top-level entry points never nest, so their sum is the time inside the renderer; whatever is left of the wall
+            // time passed outside it (the game thread, the VR deliver, a sleep). gpu_wait is a part of them (fence waits).
+            const double phase[kSpikePhases - 2] = {(now.t.gif - b.t.gif) / 1000.0, (now.t.fifo - b.t.fifo) / 1000.0,
+                                                    (now.t.flush - b.t.flush) / 1000.0, (now.t.compose - b.t.compose) / 1000.0,
+                                                    (now.t.submit - b.t.submit) / 1000.0};
+            const double gs = phase[0] + phase[1] + phase[2] + phase[3] + phase[4];
+            const double gpuWait = static_cast<double>(now.waitNs - b.waitNs) / 1.0e6;
+            const double other = std::max(0.0, wall - gs);
             if (gs >= spikeMs_ || wall >= spikeMs_) {
+                if (spikeLines_ >= spikeLineLimit_) {
+                    spikeSuppressed_++;
+                    spikeSuppressedSumMs_ += wall;
+                    spikeSuppressedMaxMs_ = std::max(spikeSuppressedMaxMs_, wall);
+                    for (std::size_t i = 0; i < 5; ++i) spikeSuppressedPhaseMs_[i] += phase[i];
+                    spikeSuppressedPhaseMs_[5] += gpuWait;
+                    spikeSuppressedPhaseMs_[6] += other;
+                } else {
                 spikeLines_++;
                 std::fprintf(stderr,
-                             "[core2] spike vblank=%llu wall=%.1f gs=%.1f upload=%.1f (%.0f, %.0f KiB) texture=%.1f "
-                             "readback=%.1f translate=%.1f draw=%.1f targets=%.1f clut=%.1f patch=%.1f gpu_wait=%.1f "
+                             "[core2] spike vblank=%llu wall=%.1f in_renderer=%.1f (gif=%.1f fifo=%.1f flush=%.1f compose=%.1f "
+                             "submit=%.1f) other=%.1f gpu_wait=%.1f within(readback=%.1f texture=%.1f replace=%.1f targets=%.1f "
+                             "upload=%.1f (%.0f, %.0f KiB) patch=%.1f) "
                              "readbacks=%llu (download %llu, store %llu, keep %llu) created=%llu images=%llu allocated=%llu "
                              "decodes=%llu submits=%llu glm_writes=%llu dirty=%llu gpu_busy=%.1f fragments=%llu prims=%llu\n",
-                             static_cast<unsigned long long>(vblanks_), wall, gs, (now.upload - b.upload) / 1000.0,
-                             now.uploads - b.uploads, (now.swizzleBytes - b.swizzleBytes) / 1024.0,
-                             (now.texture - b.texture) / 1000.0, (now.readback - b.readback) / 1000.0,
-                             (now.translate - b.translate) / 1000.0, (now.draw - b.draw) / 1000.0,
-                             (now.targets - b.targets) / 1000.0, (now.clut - b.clut) / 1000.0,
-                             (now.patch - b.patch) / 1000.0, static_cast<double>(now.waitNs - b.waitNs) / 1.0e6,
+                             static_cast<unsigned long long>(vblanks_), wall, gs, phase[0], phase[1], phase[2], phase[3], phase[4],
+                             other, gpuWait, (now.t.readback - b.t.readback) / 1000.0, (now.t.texture - b.t.texture) / 1000.0,
+                             (now.t.replace - b.t.replace) / 1000.0, (now.t.targets - b.t.targets) / 1000.0,
+                             (now.t.upload - b.t.upload) / 1000.0, now.uploads - b.uploads,
+                             (now.swizzleBytes - b.swizzleBytes) / 1024.0, (now.t.patch - b.t.patch) / 1000.0,
                              static_cast<unsigned long long>(now.readbacks - b.readbacks),
                              static_cast<unsigned long long>(now.downloads - b.downloads),
                              static_cast<unsigned long long>(now.stores - b.stores),
@@ -716,6 +786,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
                              static_cast<double>(now.gpuNs - b.gpuNs) / 1.0e6,
                              static_cast<unsigned long long>(now.fragments - b.fragments),
                              static_cast<unsigned long long>(now.prims - b.prims));
+                }
             }
         }
         spikeMark_ = now;
@@ -1656,6 +1727,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     ImageId MemoryTextureDecoded(const writeback::BatchTranslation &t, std::uint64_t tex0, std::uint64_t texa, std::uint64_t tex1,
                                  std::uint64_t miptbp1, std::uint64_t miptbp2, std::uint32_t &mipInfo) {
         ScopedUs timer(clock_, &PhaseTimes::texture);
+        ScopedSpike spikeTimer(spk_.texture);
         writeback::TextureKey key;
         key.tbp = t.glmBp;
         key.tbw = t.glmBw;
@@ -1988,6 +2060,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     bool ApplyDirty(Target &t) {
         if (t.dirty.empty()) return true;
         ScopedUs timer(clock_, &PhaseTimes::patch);
+        ScopedSpike spikeTimer(spk_.patch);
         std::vector<Dirty> pending;
         pending.swap(t.dirty);
         for (const Dirty &d : pending) {
@@ -2112,6 +2185,77 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     std::uint32_t hudPreWidth_ = 0, hudPreHeight_ = 0, hudBase_ = 0;
     std::uint64_t hudPreVblank_ = ~std::uint64_t{0};
     bool sceneCopyPending_ = false;  // the last draw into the display buffer was the whole-screen scene copy
+    // PC VR HUD layers: every HUD draw (each draw into the display buffer after the scene copy) is drawn a second and a third time,
+    // into an image cleared black and one cleared white, the same size as the display buffer. A GS blend is linear in the colour
+    // under it (k * Cd + m), so the black layer holds m (the HUD's own colour, premultiplied) and white minus black holds k (how
+    // much of what is under it shows through): the HUD's exact colours and see-through parts, without guessing them from the
+    // scene. The VR pass shows them as the HUD panel. GT4_VR_HUD_LAYERS=0 goes back to comparing the buffer before and after.
+    ImageId hudBlack_ = kNoImage, hudWhite_ = kNoImage;
+    ImageId hudDisplayImage_ = kNoImage;  // the display buffer's image whose draws are replayed
+    std::uint32_t hudLayerWidth_ = 0, hudLayerHeight_ = 0;
+    bool hudLayersActive_ = false;
+    std::uint64_t hudLayerVblank_ = ~std::uint64_t{0}, hudLayerDraws_ = 0, hudLayerFrames_ = 0;
+    static bool HudLayersWanted() {
+        static const bool wanted = [] {
+            const char *v = std::getenv("GT4_VR_HUD_LAYERS");
+            return !(v && std::strcmp(v, "0") == 0);
+        }();
+        return wanted;
+    }
+    // GT4_VR_FRAME_TRACE=1: in a VR race, two VBlank intervals of every 1200 (about 20 s) list every batch drawn and the points the
+    // VR capture takes (scene copy, HUD start), for finding where the game draws something (the rear-view mirror).
+    static bool VrFrameTrace() {
+        static const bool on = [] {
+            const char *v = std::getenv("GT4_VR_FRAME_TRACE");
+            return v && std::strcmp(v, "0") != 0;
+        }();
+        return on;
+    }
+    bool VrFrameTraceNow() const {
+        return VrFrameTrace() && nearExpectedVblank_ != ~std::uint64_t{0} && vblanks_ % 1200u < 2u && vblanks_ >= 1200u;
+    }
+
+    void StartHudLayers(Target &display) {
+        hudLayersActive_ = false;
+        if (!HudLayersWanted()) return;
+        std::string error;
+        if (hudBlack_ == kNoImage || hudWhite_ == kNoImage || hudLayerWidth_ != display.width || hudLayerHeight_ != display.height) {
+            if (hudBlack_ != kNoImage) RetireSharedImage(hudBlack_);
+            if (hudWhite_ != kNoImage) RetireSharedImage(hudWhite_);
+            hudBlack_ = gpu_.CreateImage(display.width, display.height, true, error);
+            hudWhite_ = hudBlack_ == kNoImage ? kNoImage : gpu_.CreateImage(display.width, display.height, true, error);
+            hudLayerWidth_ = display.width;
+            hudLayerHeight_ = display.height;
+        }
+        if (hudBlack_ == kNoImage || hudWhite_ == kNoImage) return;
+        // PSMCT16 words: black 0x0000, white 0x7FFF (the alpha bit clear in both).
+        if (!gpu_.ClearImage(hudBlack_, 0x0000u, error) || !gpu_.ClearImage(hudWhite_, 0x7FFFu, error)) {
+            std::fprintf(stderr, "[hw] VR HUD layers: clear failed (%s)\n", error.c_str());
+            return;
+        }
+        hudDisplayImage_ = display.image;
+        hudLayersActive_ = true;
+        hudLayerVblank_ = vblanks_;
+        if (++hudLayerFrames_ == 1) {
+            std::fprintf(stderr, "[hw] VR HUD layers: the HUD is drawn on its own (black and white layers, %u x %u native)\n",
+                         display.width, display.height);
+        }
+    }
+    // The HUD draw just drawn into the display buffer, again into the two layers. False only on a GPU failure.
+    bool DrawHudLayers(const DrawBatch &draw, const Target &display, std::string &error) {
+        if (display.width != hudLayerWidth_ || display.height != hudLayerHeight_) {
+            hudLayersActive_ = false;  // the buffer grew: the layers come back at the next frame's HUD
+            return true;
+        }
+        for (const ImageId layer : {hudBlack_, hudWhite_}) {
+            DrawBatch copy = draw;
+            copy.frame = layer;
+            if (draw.texture != kNoImage && draw.texture == display.image) copy.texture = layer;  // a draw reading the buffer reads its layer
+            if (!gpu_.Draw(copy, error)) return false;
+        }
+        ++hudLayerDraws_;
+        return true;
+    }
 
     // PC VR: the eye and HUD snapshot images are also read by the VR pass in the backend's own command buffers, which Gpu's
     // "destroy when the GPU is done" does not see (it waits for CORE2's submissions only). An image replaced at a size change
@@ -2216,6 +2360,87 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     std::vector<std::int32_t> twinMoves_;  // each twin vertex's move, 1/16 pixel
     std::uint64_t twinBatches_ = 0;
 
+    // The rear-view mirror (2026-12-05). After the race scene the game draws its mirror into the scene's colour target: an untextured
+    // sprite over the mirror's rectangle that writes depth with ZTST ALWAYS (the mirror's own depth clear; 223,20 - 417,77 of
+    // 640 x 448, top centre), then the rear view's sky, course and cars and the frame, every draw inside that rectangle (traced
+    // 2026-12-04 with GT4_VR_FRAME_TRACE). Its depth words are the rear camera's, so the right eye's twin moved them as if they were
+    // in front: the mirror floated a hand's width from the face (owner's headset, 2026-12-05). It is shown like the HUD instead:
+    // the right eye gets no twin of it, the left eye gets back what the rectangle held before the mirror (mirrorUnder_), and the
+    // VR pass shows the game's picture there (GpuFrame::overlay*: on the HUD panel, or flat in both eyes with GT4_VR_HUD=picture).
+    bool mirrorDrawing_ = false;          // between the mirror's depth clear and the eyes' snapshots
+    ImageId mirrorTarget_ = kNoImage;     // the scene colour target it is drawn into
+    PixelRect mirrorRect_{};              // its rectangle (native pixels)
+    ImageId mirrorUnder_ = kNoImage;      // the target's pixels under the mirror, taken just before its depth clear
+    std::uint32_t mirrorUnderWidth_ = 0, mirrorUnderHeight_ = 0;
+    // The eye pair whose left eye was given back the rectangle (pairVblank_), the rectangle as a share of the target, diagnostics.
+    std::uint64_t mirrorPairVblank_ = ~std::uint64_t{0};
+    float mirrorShown_[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    std::uint64_t mirrorFrames_ = 0, flatTwins_ = 0;
+
+    static bool Inside(const PixelRect &r, const PixelRect &outer) {
+        return r.x0 >= outer.x0 && r.y0 >= outer.y0 && r.x1 <= outer.x1 && r.y1 <= outer.y1;
+    }
+    // A draw into the scene's colour target, while single-pass stereo draws its twins: true when it belongs to the mirror (and so
+    // gets no twin). Starts the mirror at its depth clear.
+    bool NoteMirrorDraw(Target &frameTarget, const writeback::BatchTranslation &t, const Batch &batch, bool wholeTarget) {
+        namespace gf = gpu::gpufield;
+        const auto &f = t.state.fields;
+        const bool sprite = (batch.state.effectivePrim & 7u) == 6u;
+        const bool depthClear = sprite && !t.hasTexture && f[gf::Ztest] != 0 && f[gf::Ztst] == 1u && f[gf::Zmsk] == 0 && f[gf::Fbmsk] == 0u;
+        if (depthClear && wholeTarget) {
+            mirrorDrawing_ = false;  // the scene's own clear: a new scene (a mirror before it was not one)
+            return false;
+        }
+        if (mirrorDrawing_) return frameTarget.image == mirrorTarget_ && Inside(t.rect, mirrorRect_);
+        // The mirror's depth clear: a box in the top half, at least 1/8 of the width and 1/32 of the height (a probe of a few pixels
+        // is no mirror), not across the whole width.
+        const std::int32_t w = t.rect.x1 - t.rect.x0 + 1, h = t.rect.y1 - t.rect.y0 + 1;
+        const std::int32_t tw = static_cast<std::int32_t>(frameTarget.width), th = static_cast<std::int32_t>(frameTarget.height);
+        if (!depthClear || wholeTarget || w < tw / 8 || h < th / 32 || w > tw * 3 / 4 || t.rect.y1 >= th / 2) return false;
+        std::string error;
+        if (mirrorUnder_ == kNoImage || mirrorUnderWidth_ != frameTarget.width || mirrorUnderHeight_ != frameTarget.height) {
+            if (mirrorUnder_ != kNoImage) gpu_.DestroyImage(mirrorUnder_);
+            mirrorUnder_ = gpu_.CreateImage(frameTarget.width, frameTarget.height, true, error);
+            mirrorUnderWidth_ = frameTarget.width;
+            mirrorUnderHeight_ = frameTarget.height;
+        }
+        if (mirrorUnder_ == kNoImage) return false;
+        PixelRect r = t.rect;
+        r.x0 = std::max(r.x0, 0);
+        r.y0 = std::max(r.y0, 0);
+        r.x1 = std::min(r.x1, tw - 1);
+        r.y1 = std::min(r.y1, th - 1);
+        if (!gpu_.CopyImage(frameTarget.image, mirrorUnder_, r.x0, r.y0, r.x1, r.y1, error)) return false;
+        mirrorDrawing_ = true;
+        mirrorTarget_ = frameTarget.image;
+        mirrorRect_ = r;
+        if (++mirrorFrames_ == 1) {
+            std::fprintf(stderr, "[hw] single-pass stereo: rear-view mirror found at %d,%d - %d,%d of %ux%u (vblank %llu); shown like the HUD, "
+                                 "not in the eyes' depth\n",
+                         r.x0, r.y0, r.x1, r.y1, frameTarget.width, frameTarget.height, static_cast<unsigned long long>(vblanks_));
+        }
+        return true;
+    }
+    // The left eye was just taken from the scene target (slot 2): give it back the pixels under the mirror. The rectangle is kept for
+    // the VR pass with this eye pair.
+    void TakeMirrorOutOfLeftEye(const Target &colourTarget) {
+        if (!mirrorDrawing_) return;
+        mirrorDrawing_ = false;
+        const SceneSnapshot &left = snapshots_[2];
+        if (mirrorUnder_ == kNoImage || colourTarget.image != mirrorTarget_ || left.colour == kNoImage || left.width != mirrorUnderWidth_ ||
+            left.height != mirrorUnderHeight_) {
+            return;
+        }
+        std::string error;
+        if (!gpu_.CopyImage(mirrorUnder_, left.colour, mirrorRect_.x0, mirrorRect_.y0, mirrorRect_.x1, mirrorRect_.y1, error)) return;
+        mirrorPairVblank_ = vblanks_;
+        const float w = static_cast<float>(left.width), h = static_cast<float>(left.height);
+        mirrorShown_[0] = static_cast<float>(mirrorRect_.x0) / w;
+        mirrorShown_[1] = static_cast<float>(mirrorRect_.y0) / h;
+        mirrorShown_[2] = static_cast<float>(mirrorRect_.x1 + 1) / w;
+        mirrorShown_[3] = static_cast<float>(mirrorRect_.y1 + 1) / h;
+    }
+
     // The twin of a target's image (created, or made again when the target's size changed); kNoImage when it cannot be made.
     ImageId TwinOf(const Target &target) {
         for (Twin &t : twins_) {
@@ -2258,7 +2483,8 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
 
     // The right eye's copy of a batch just drawn (see singlePass_). False only on a GPU failure.
     std::uint64_t twinPrepNs_ = 0, twinDrawNs_ = 0;  // diagnostics: the twin's CPU time (preparing, Gpu::Draw)
-    bool DrawTwin(const DrawBatch &draw, const Target &frameTarget, const Target *depthTarget, std::string &error) {
+    // `flat`: a 2D draw (see the caller), drawn into the right eye where the left eye has it.
+    bool DrawTwin(const DrawBatch &draw, const Target &frameTarget, const Target *depthTarget, bool flat, std::string &error) {
         const auto prepStart = std::chrono::steady_clock::now();
         const ImageId twinFrame = TwinOf(frameTarget);
         const ImageId twinDepth = depthTarget ? TwinOf(*depthTarget) : kNoImage;
@@ -2268,7 +2494,12 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         // no move, and the twin draws the same vertex and primitive lists (no copy).
         // The race's backdrop pass too: its depth words are on its own scale (backdropDrawing_), and it is infinitely far.
         const bool backdrop = backdropDrawing_ && frameTarget.image == backdropTarget_;
-        const bool moves = depthTarget && pxAtMax > 0.0f && draw.zMax != 0 && !backdrop;
+        if (flat && depthTarget && draw.zMax != 0 && ++flatTwins_ == 1) {
+            std::fprintf(stderr, "[hw] single-pass stereo: a 2D draw (sprites or screen-space texture coordinates) into the scene: drawn "
+                                 "into the right eye unmoved, like the HUD (vblank %llu)\n",
+                         static_cast<unsigned long long>(vblanks_));
+        }
+        const bool moves = depthTarget && pxAtMax > 0.0f && draw.zMax != 0 && !backdrop && !flat;
         if (moves) {
             twinVertices_ = *draw.vertices;
             twinDraws_ = *draw.draws;
@@ -2330,6 +2561,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
             if (t.alive && t.view.basePointer == sceneBase_ && t.view.psm == Psm::Ct32 && t.view.bufferWidth == 10 && !IsDepthClass(t.cls)) {
                 TakeSceneSnapshot(t, RealPassSlot());
                 if (singlePass_) {
+                    TakeMirrorOutOfLeftEye(t);
                     TakeSceneSnapshot(t, 3, true);
                     singlePassDrawing_ = false;
                 }
@@ -3161,6 +3393,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
                                 std::strcmp(std::getenv("GT4_CORE2_BATCH_READBACK"), "0") != 0;
     bool Readback(const BlockSpan &span, const BufferView *limitView = nullptr, const PixelRect *limit = nullptr) {
         ScopedUs timer(clock_, &PhaseTimes::readback);
+        ScopedSpike spikeTimer(spk_.readback);  // includes the fence waits of the readback
         std::vector<Target *> order;
         for (Target &t : targets_) {
             if (!t.alive || t.drawn.Empty()) continue;
@@ -3545,6 +3778,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         } auditOnExit{this};
         AuditIds("before upload");
         ScopedUs uploadTimer(clock_, &PhaseTimes::upload);
+        ScopedSpike spikeUploadTimer(spk_.upload);
         NoteBaseWrite noteBaseWrite{*this, BaseWriteKey(c.dbp, c.dbw, c.dpsm)};
         times_.uploads += 1;
         const auto psm = memory::decodePsm(c.dpsm);
@@ -4177,6 +4411,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
             return nullptr;
         }
         ScopedUs timer(clock_, &PhaseTimes::texture);
+        ScopedSpike spikeTimer(spk_.replace);
         const std::uint64_t tex0 = batch.state.ctx.tex0, texa = batch.state.env.texa, clamp = batch.state.ctx.clamp;
         const std::uint64_t tex1 = batch.state.ctx.tex1;
         // Chapter 11.1: memory sources only; the palette is the CLUT buffer the CPU unit holds. IN-534: a palette loaded on
@@ -4664,6 +4899,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
             }
         }
         ScopedUs targetsTimer(clock_, &PhaseTimes::targets);
+        ScopedSpike spikeTargetsTimer(spk_.targets);
         Target *frameTarget = DrawTarget(t.frameView, t.rect);
         if (!frameTarget) {
             counters.batchesEmpty++;
@@ -5077,7 +5313,8 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
             }
             return std::pair<long long, long long>{first, last};
         }();
-        if (traceRange.first >= 0 && static_cast<long long>(vblanks_) >= traceRange.first && static_cast<long long>(vblanks_) <= traceRange.second) {
+        if ((traceRange.first >= 0 && static_cast<long long>(vblanks_) >= traceRange.first && static_cast<long long>(vblanks_) <= traceRange.second) ||
+            VrFrameTraceNow()) {
             const std::uint64_t tex0 = batch.state.ctx.tex0;
             std::fprintf(stderr,
                          "[core2] batch frame=%u/%u/%02x z=%u tex=%u/%u/%02x from=%s rect=%d,%d,%d,%d prims=%zu "
@@ -5149,6 +5386,7 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
                     if (fix > 0x80u) {
                         TakeSceneSnapshot(*frameTarget, RealPassSlot());
                         if (singlePass_) {
+                            TakeMirrorOutOfLeftEye(*frameTarget);
                             TakeSceneSnapshot(*frameTarget, 3, true);
                             singlePassDrawing_ = false;
                         }
@@ -5176,11 +5414,15 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         if ((nearExpectedVblank_ != ~std::uint64_t{0}) && frameTarget->view.psm == Psm::Ct16 && frameTarget->view.bufferWidth == 10) {
             const bool wholeTarget = t.rect.x0 <= 0 && t.rect.y0 <= 0 && t.rect.x1 >= 639 && t.rect.y1 >= 447;
             if (wholeTarget && t.hasTexture) {
+                if (!sceneCopyPending_ && VrFrameTraceNow()) std::fprintf(stderr, "[vr-trace] vblank %llu: scene copy to the display\n", static_cast<unsigned long long>(vblanks_));
+                hudLayersActive_ = false;  // a new frame: its HUD starts after this copy
                 if (!sceneCopyPending_) NoteSceneCopy();  // before the copy draws (the scene target is still the finished scene)
                 sceneCopyPending_ = true;
             } else if (sceneCopyPending_) {
                 sceneCopyPending_ = false;
                 TakeHudSnapshot(*frameTarget);
+                StartHudLayers(*frameTarget);
+                if (VrFrameTraceNow()) std::fprintf(stderr, "[vr-trace] vblank %llu: HUD starts (display bp %u)\n", static_cast<unsigned long long>(vblanks_), frameTarget->view.basePointer);
             }
         }
         // The race's backdrop pass (backdropDrawing_), in the scene's 32-bit 640-wide target of a single-pass stereo frame: from the
@@ -5213,16 +5455,34 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         } else if (!singlePassDrawing_) {
             backdropDrawing_ = false;
         }
+        // Single-pass stereo: the rear-view mirror (NoteMirrorDraw; its tone and frame draws have no depth target, so every draw into
+        // the scene target is looked at), which gets no twin. GT4_VR_MIRROR_STEREO=1 leaves it in the eyes' depth as before.
+        static const bool mirrorAsHud = [] {
+            const char *v = std::getenv("GT4_VR_MIRROR_STEREO");
+            return !(v && std::strcmp(v, "0") != 0);
+        }();
+        bool mirrorDraw = false;
+        if (mirrorAsHud && singlePassDrawing_ && frameTarget->view.psm == Psm::Ct32 && frameTarget->view.bufferWidth == 10) {
+            const bool wholeTarget = t.rect.x0 <= 0 && t.rect.y0 <= 0 && t.rect.x1 >= 639 && t.rect.y1 >= 447;
+            mirrorDraw = NoteMirrorDraw(*frameTarget, t, batch, wholeTarget);
+        } else if (!singlePassDrawing_) {
+            mirrorDrawing_ = false;
+        }
+        // A 2D draw into the scene (sprites, or a texture with screen-space coordinates: PRIM.FST), such as the pause menu: its depth
+        // words are no distance, so the right eye gets it where the left eye has it (flat, like the HUD). The race scene itself never
+        // has one with a depth target besides its clears and the sun's visibility probes (traced 2026-12-04), which no move needs.
+        const bool flat2d = (batch.state.effectivePrim & 7u) == 6u || (t.hasTexture && (batch.state.effectivePrim & 0x100u) != 0);
         std::string error;
         bool drawn = false;
         {
             ScopedUs timer(clock_, &PhaseTimes::draw);
             drawn = gpu_.Draw(draw, error);
+            if (drawn && hudLayersActive_ && frameTarget->image == hudDisplayImage_) drawn = DrawHudLayers(draw, *frameTarget, error);
             // Single-pass stereo: the scene's colour target (32-bit, 640 wide), or a target that already has a twin (its depth
             // buffer drawn as colour: the game's depth clear), gets the right eye's copy.
-            if (drawn && singlePassDrawing_ && vblanks_ <= nearExpectedVblank_ + 2 &&
+            if (drawn && singlePassDrawing_ && !mirrorDraw && vblanks_ <= nearExpectedVblank_ + 2 &&
                 ((frameTarget->view.psm == Psm::Ct32 && frameTarget->view.bufferWidth == 10) || ExistingTwin(frameTarget->image) != kNoImage)) {
-                drawn = DrawTwin(draw, *frameTarget, depthTarget, error);
+                drawn = DrawTwin(draw, *frameTarget, depthTarget, flat2d, error);
             }
             if (!gpu_.Threaded()) {  // threaded, Core2Stats() reads them (an exact read here would wait for every draw)
                 stats.specialisedBatches = gpu_.Stats().specialisedBatches;
@@ -5661,6 +5921,20 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
     // PC VR dual stereo: the snapshots of the frame's near-layer passes (slot 0 is the pass before, slots 1.. the near passes),
     // when the hook announced them and all of them were taken. Slots 1..3 are the centre, left and right near passes.
     void FindHud(writeback::GpuFrame &out) const {
+        // The HUD layers of the frame's HUD (StartHudLayers), when there are: white in hudPreImage, black in hudFinalImage.
+        if (HudLayersWanted() && hudBlack_ != kNoImage && hudWhite_ != kNoImage && hudLayerVblank_ <= vblanks_ && hudLayerVblank_ + 2 >= vblanks_ &&
+            hudDisplayImage_ != kNoImage) {
+            out.hudPreImage = gpu_.TargetImage(hudWhite_);
+            out.hudFinalImage = gpu_.TargetImage(hudBlack_);
+            out.hudWidth = hudLayerWidth_ * scale_;
+            out.hudHeight = hudLayerHeight_ * scale_;
+            out.hudLayers = true;
+            // The display buffer before the HUD (TakeHudSnapshot, taken with the layers' start): the picture without the HUD.
+            if (hudPre_ != kNoImage && hudPreVblank_ == hudLayerVblank_ && hudPreWidth_ == hudLayerWidth_ && hudPreHeight_ == hudLayerHeight_) {
+                out.hudSceneImage = gpu_.TargetImage(hudPre_);
+            }
+            return;
+        }
         if (hudPre_ == kNoImage || hudPreVblank_ > vblanks_ || hudPreVblank_ + 2 < vblanks_) return;  // two intervals at 30 frames per second
         for (const Target &d : targets_) {
             if (!d.alive || d.view.psm != Psm::Ct16 || d.view.bufferWidth != 10 || d.view.basePointer != hudBase_) continue;
@@ -5691,6 +5965,13 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         out.nearWidth = width * scale_;
         out.nearHeight = height * scale_;
         out.nearCount = 3;
+        // The rear-view mirror taken out of this eye pair (TakeMirrorOutOfLeftEye): the VR pass shows the picture there instead.
+        if (mirrorPairVblank_ == pairVblank_) {
+            out.overlayX0 = mirrorShown_[0];
+            out.overlayY0 = mirrorShown_[1];
+            out.overlayX1 = mirrorShown_[2];
+            out.overlayY1 = mirrorShown_[3];
+        }
         out.nearFrameId = pairFrame_;
         out.nearFrameIdLeft = eyeFrame_[0];
         out.nearFrameIdRight = eyeFrame_[1];
@@ -5875,6 +6156,17 @@ struct Renderer::Impl final : public BatchSink, public SyncSink, public Transfer
         hudPre_ = kNoImage;
         hudPreWidth_ = hudPreHeight_ = 0;
         hudPreVblank_ = ~std::uint64_t{0};
+        if (hudBlack_ != kNoImage) gpu_.DestroyImage(hudBlack_);
+        if (hudWhite_ != kNoImage) gpu_.DestroyImage(hudWhite_);
+        hudBlack_ = hudWhite_ = hudDisplayImage_ = kNoImage;
+        hudLayerWidth_ = hudLayerHeight_ = 0;
+        hudLayersActive_ = false;
+        hudLayerVblank_ = ~std::uint64_t{0};
+        if (mirrorUnder_ != kNoImage) gpu_.DestroyImage(mirrorUnder_);
+        mirrorUnder_ = mirrorTarget_ = kNoImage;
+        mirrorUnderWidth_ = mirrorUnderHeight_ = 0;
+        mirrorDrawing_ = false;
+        mirrorPairVblank_ = ~std::uint64_t{0};
         for (const auto &[id, since] : retiredShared_) gpu_.DestroyImage(id);
         retiredShared_.clear();
         // Delayed downloads reduce images of the old targets: the next download of each rectangle is read back as a first one.
@@ -6074,6 +6366,7 @@ bool Renderer::GifTransfer(std::uint32_t path, const std::uint8_t *bytes, std::s
     if (path == 0 || path > 3 || byteCount % 16 != 0) return false;
     Impl &s = *impl_;
     ScopedUs gifTimer(s.clock_, &PhaseTimes::gif);
+    ScopedSpike spikeGifTimer(s.spk_.gif);
     const std::size_t count = byteCount / 16;
     static const long long gifTraceAt = std::getenv("GT4_CORE2_BATCH_TRACE_AT")
                                             ? std::atoll(std::getenv("GT4_CORE2_BATCH_TRACE_AT"))
@@ -6162,6 +6455,7 @@ std::size_t Renderer::ReadFifo(void *destination, std::size_t byteCount) {
     Impl &s = *impl_;
     if (byteCount == 0) return 0;
     ScopedUs fifoTimer(s.clock_, &PhaseTimes::fifo);
+    ScopedSpike spikeFifoTimer(s.spk_.fifo);
     s.frontEnd_.FlushBatch(FlushReason::Transfer);
     if (s.pendingRead_ && s.memory_.LocalToHostPending()) {
         const LocalToHostSetup &setup = *s.pendingRead_;
@@ -6207,6 +6501,7 @@ std::size_t Renderer::ReadFifo(void *destination, std::size_t byteCount) {
 void Renderer::Flush() {
     Impl &s = *impl_;
     ScopedUs vblankTimer(s.clock_, &PhaseTimes::vblank);
+    ScopedSpike spikeFlushTimer(s.spk_.flush);
     static const BlockRange kEverything{0, kAllBlocks};
     s.frontEnd_.VBlank(&kEverything, 1);
     s.frontEnd_.FlushBatch(FlushReason::VBlank);
@@ -6229,6 +6524,7 @@ void Renderer::Flush() {
         }
     }
     s.TrimTexturePool();
+    spikeFlushTimer.Stop();  // the VBlank work up to here belongs to the window this line closes
     s.NoteSpike();
     // S3: GT4_CORE2_GPU_PROFILE_AT=<vblank> maps the GPU cost of the next VBlank's commands.
     if (s.profileAt_ >= 0) {
@@ -6332,22 +6628,26 @@ void Renderer::Flush() {
         s.lastWaitNs_ = s.gpu_.Stats().waitNs;
         s.times_ = PhaseTimes{};
         s.spikeMark_ = s.TakeSpikeMark();  // the phase times restart from 0
+        s.PrintSpikeSummary();
         s.spikeLines_ = 0;
     }
     std::string error;
     {
         ScopedUs timer(s.clock_, &PhaseTimes::flush);
+        ScopedSpike spikeSubmitTimer(s.spk_.submit);  // the submission can wait for a free frame slot's fence
         if (s.gpu_.Ready() && !s.gpu_.Submit(false, error)) s.Fail(error);
     }
 }
 
 bool Renderer::ComposeFrameGpu(writeback::GpuFrame &out) {
     ScopedUs timer(impl_->clock_, &PhaseTimes::compose);
+    ScopedSpike spikeTimer(impl_->spk_.compose);
     return impl_->ComposeGpu(out);
 }
 
 bool Renderer::ReadGpuFrame(const writeback::GpuFrame &frame, std::vector<std::uint32_t> &pixels) {
     if (!frame.valid) return false;
+    ScopedSpike spikeTimer(impl_->spk_.compose);  // a display readback waits for the GPU
     std::string error;
     if (!impl_->gpu_.ReadDisplay(frame.width, frame.height, pixels, error, frame.presentScaled, frame.fxaa)) {
         impl_->Fail(error);

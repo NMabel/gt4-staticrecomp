@@ -12,6 +12,10 @@ namespace gt4::vr::stereo {
 
 struct Pass;
 
+// The most picture slots the pass serves (slot numbers 0 .. kMaxSlots - 1). The bridge's ring (vr_openxr.cpp kSlots) may use
+// fewer: a slot's own images are made on its first use, so slots never used cost no video memory.
+constexpr std::uint32_t kMaxSlots = 8;
+
 // Creates the pipeline; nullptr (and a printed reason) when it cannot.
 Pass *create(VkDevice device, VkPhysicalDevice physical);
 void destroy(Pass *pass);
@@ -27,9 +31,19 @@ bool record_depth_copy(Pass *pass, VkCommandBuffer cmd, std::uint32_t slot, VkIm
 bool record_near_copy(Pass *pass, VkCommandBuffer cmd, std::uint32_t slot, std::uint32_t width, std::uint32_t height,
                       const VkImage colour[3], const VkImage depth[3]);
 
-// Copies the display buffer before and after the HUD (R32_UINT, layout GENERAL, width x height) into the slot's own images.
+// Copies the display buffer before and after the HUD (R32_UINT, layout GENERAL, width x height) into the slot's own images; with
+// `layers`, `pre` and `final_image` are instead the HUD drawn on its own over white and over black (NearLayers::hud_layers), and
+// `scene` (or VK_NULL_HANDLE) the display buffer before the HUD, for record_window.
 bool record_hud_copy(Pass *pass, VkCommandBuffer cmd, std::uint32_t slot, std::uint32_t width, std::uint32_t height, VkImage pre,
-                     VkImage final_image);
+                     VkImage final_image, bool layers = false, VkImage scene = VK_NULL_HANDLE);
+
+// Rendering queue, after record_hud_copy of `slot` (with the layers and the scene): the game window's picture (vr_window.comp), the
+// slot's picture (`picture`, TRANSFER_SRC_OPTIMAL, width x height, left so) with the game's HUD taken out and, with `draw_hud`, drawn
+// again through `to_hud` (3 x 3 by rows: a picture point (u, v, 1), 0..1 with y down, to a homogeneous HUD point, 0..1). Returns
+// the image (RGBA8, width x height, layout GENERAL, written by a compute shader), shared by the slots and valid until the next call;
+// VK_NULL_HANDLE when the slot has no HUD layers or scene (the window then shows the picture as it is).
+VkImage record_window(Pass *pass, VkCommandBuffer cmd, std::uint32_t slot, VkImage picture, std::uint32_t width, std::uint32_t height,
+                      bool draw_hud, const float to_hud[9]);
 
 // The GS depth word is Zmax * kDepthWordScale / d (d = metres along the view axis; 0 = infinitely far). Measured
 // 2026-11-24 (Spec II cockpit, flat road): the word rises linearly with the screen row below the horizon, 0.0684 of Zmax
@@ -49,7 +63,23 @@ struct Parameters {
   std::int32_t debug = 0;            // GT4_VR_DEBUG (see vr_stereo.comp)
   std::int32_t near_clear_word = 0;  // the near layers' depth word where nothing was drawn
   std::int32_t hud_out = 0;          // the HUD is left out of the eyes (and written for `hud_target` when there is one)
+  // 1: `target` (an R8G8B8A8_SRGB swapchain image) was made with storage and mutable-format use, so the pass may write it through
+  // an R8G8B8A8_UNORM storage view (the bytes as they are, no sRGB encoding) and resample the eyes straight into it, without the
+  // resampled image and its copy (2026-12-03). 0: the old path (eyes, resampled image, copy).
+  std::int32_t target_storage = 0;
+  // The rear-view mirror on the HUD panel (hud_out): 4/3 over the panel's aspect. The game draws the mirror 260 of 640 pixels wide for
+  // a 4:3 screen and a wider panel stretches it, so it is shown 260/640 times this of the picture's width (never wider than drawn).
+  float overlay_squeeze = 1.0f;
 };
+
+// Rendering queue, with the slot's picture: the part of the picture (`rect`: x0, y0, x1, y1 as 0..1 of it, y down) that the eye
+// images left out and that is shown as part of the HUD (the rear-view mirror): on the HUD panel with hud_out, else flat in both
+// eyes where the picture has it. nullptr or an empty rectangle: none.
+void set_overlay(Pass *pass, std::uint32_t slot, const float rect[4]);
+
+// The swapchain images record_eyes was given as `target` are gone (the eye swapchain was destroyed): the storage views the pass
+// made of them are destroyed now. The caller makes sure no command buffer still uses them. A new image can have an old handle.
+void forget_targets(Pass *pass);
 
 // Presentation queue: from the slot's picture (`picture`, RGBA8 UNORM, TRANSFER_SRC_OPTIMAL, width x height) and its
 // depth, writes the two eyes into the slot's eye image (2 width x height) and copies it into `target` (an RGBA8 image

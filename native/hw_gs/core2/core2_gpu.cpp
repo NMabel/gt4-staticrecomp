@@ -560,8 +560,14 @@ struct Gpu::Impl {
 
   // S2: device memory for images taken from 64 MiB blocks instead of one allocation per image. vkAllocateMemory is a
   // kernel call: at GT4's race start core 2 created 40-160 images per VBlank (texture decodes of new textures), which
-  // made 20-65 ms spikes. Images over 16 MiB keep an allocation of their own; empty blocks are kept for reuse.
-  // GT4_CORE2_IMAGE_BLOCKS=0 gives every image its own allocation (A/B).
+  // made 20-65 ms spikes. Images over 16 MiB keep an allocation of their own.
+  // Empty blocks (2026-12-03): the first two empty blocks of a memory type are kept for reuse (enough for the race-start storm), a
+  // further block that becomes completely empty is given back with vkFreeMemory. Before, no block was ever freed, so in a PC VR
+  // session (the race's render targets are created and replaced by the thousand) the game's video memory only ratcheted up, from
+  // 0.8 to 5.2 GB; under SteamVR the card's budget shrinks, the driver starts paging and the game froze. A given-back entry stays in
+  // imageBlocks with a null memory (images hold the block as an index, so the vector is never compacted) and is reused by the next
+  // new block. Both calls run on the renderer thread only (like every other Image member), so there is no lock.
+  // GT4_CORE2_IMAGE_BLOCKS=0 gives every image its own allocation (A/B); GT4_CORE2_KEEP_EMPTY_BLOCKS=1 keeps all empty blocks (A/B).
   static constexpr VkDeviceSize kImageBlockBytes = static_cast<VkDeviceSize>(64) << 20;
   static constexpr VkDeviceSize kOwnAllocationBytes = static_cast<VkDeviceSize>(16) << 20;
   struct MemoryBlock {
@@ -572,6 +578,16 @@ struct Gpu::Impl {
   std::vector<MemoryBlock> imageBlocks;
   bool imageBlocksOn =
       std::getenv("GT4_CORE2_IMAGE_BLOCKS") == nullptr || std::strcmp(std::getenv("GT4_CORE2_IMAGE_BLOCKS"), "0") != 0;
+  static constexpr std::size_t kKeptEmptyBlocks = 2;
+  bool keepEmptyBlocks = std::getenv("GT4_CORE2_KEEP_EMPTY_BLOCKS") != nullptr &&
+                         std::strcmp(std::getenv("GT4_CORE2_KEEP_EMPTY_BLOCKS"), "0") != 0;
+  std::uint64_t blocksGivenBack = 0;
+
+  bool block_is_empty(const MemoryBlock &block) const {
+    if (block.memory == VK_NULL_HANDLE || block.free.size() != 1) return false;
+    const auto &range = *block.free.begin();
+    return range.first == 0 && range.second == kImageBlockBytes;
+  }
 
   // First fit in the blocks of memory type `type`; a new block when none has room.
   bool take_block_memory(const VkMemoryRequirements &requirements, std::uint32_t type, Image &out, std::string &error) {
@@ -579,7 +595,7 @@ struct Gpu::Impl {
     for (int attempt = 0; attempt < 2; ++attempt) {
       for (std::size_t b = 0; b < imageBlocks.size(); ++b) {
         MemoryBlock &block = imageBlocks[b];
-        if (block.type != type) continue;
+        if (block.memory == VK_NULL_HANDLE || block.type != type) continue;
         for (auto range = block.free.begin(); range != block.free.end(); ++range) {
           const VkDeviceSize start = range->first, end = range->first + range->second;
           const VkDeviceSize at = (start + alignment - 1) / alignment * alignment;
@@ -602,7 +618,15 @@ struct Gpu::Impl {
         return false;
       }
       block.free[0] = kImageBlockBytes;
-      imageBlocks.push_back(std::move(block));
+      std::size_t slot = imageBlocks.size();
+      for (std::size_t b = 0; b < imageBlocks.size(); ++b) {
+        if (imageBlocks[b].memory == VK_NULL_HANDLE) {
+          slot = b;
+          break;
+        }
+      }
+      if (slot == imageBlocks.size()) imageBlocks.push_back(std::move(block));
+      else imageBlocks[slot] = std::move(block);
       stats.imageBlocks++;
     }
     error = "CORE2 image does not fit an image memory block";
@@ -612,20 +636,40 @@ struct Gpu::Impl {
   // Returns a block range, merged with its free neighbours.
   void give_block_memory(std::int32_t blockIndex, VkDeviceSize offset, VkDeviceSize size) {
     if (blockIndex < 0 || static_cast<std::size_t>(blockIndex) >= imageBlocks.size()) return;
-    std::map<VkDeviceSize, VkDeviceSize> &free = imageBlocks[static_cast<std::size_t>(blockIndex)].free;
+    MemoryBlock &owner = imageBlocks[static_cast<std::size_t>(blockIndex)];
+    if (owner.memory == VK_NULL_HANDLE) return;
+    std::map<VkDeviceSize, VkDeviceSize> &free = owner.free;
     auto next = free.lower_bound(offset);
     if (next != free.end() && offset + size == next->first) {
       size += next->second;
       next = free.erase(next);
     }
+    bool merged = false;
     if (next != free.begin()) {
       auto previous = std::prev(next);
       if (previous->first + previous->second == offset) {
         previous->second += size;
-        return;
+        merged = true;
       }
     }
-    free[offset] = size;
+    if (!merged) free[offset] = size;
+    // The whole block is one free range: no image uses it. Only called from release(), i.e. after the GPU finished with the image.
+    if (keepEmptyBlocks || !block_is_empty(owner)) return;
+    std::size_t emptyOthers = 0, inUse = 0;
+    for (std::size_t b = 0; b < imageBlocks.size(); ++b) {
+      if (b == static_cast<std::size_t>(blockIndex) || imageBlocks[b].memory == VK_NULL_HANDLE) continue;
+      if (imageBlocks[b].type == owner.type && block_is_empty(imageBlocks[b])) ++emptyOthers;
+      else if (!block_is_empty(imageBlocks[b])) ++inUse;
+    }
+    if (emptyOthers < kKeptEmptyBlocks) return;
+    gt4_hwd_vkFreeMemory(device, owner.memory, nullptr);
+    owner.memory = VK_NULL_HANDLE;
+    owner.free.clear();
+    ++blocksGivenBack;
+    if (blocksGivenBack <= 3 || blocksGivenBack % 100 == 0) {
+      std::fprintf(stderr, "[core2] image memory: an empty 64 MiB block given back (%zu in use, %zu kept empty, %llu given back so far)\n",
+                   inUse, emptyOthers, static_cast<unsigned long long>(blocksGivenBack));
+    }
   }
 
   bool make_image(Image &out, std::uint32_t nativeWidth, std::uint32_t nativeHeight, std::uint32_t imageScale,
@@ -2327,7 +2371,9 @@ Gpu::~Gpu() {
   s.release(s.presentOut);
   if (s.timestamps) gt4_hwd_vkDestroyQueryPool(s.device, s.timestamps, nullptr);
   if (s.statistics) gt4_hwd_vkDestroyQueryPool(s.device, s.statistics, nullptr);
-  for (Impl::MemoryBlock &block : s.imageBlocks) gt4_hwd_vkFreeMemory(s.device, block.memory, nullptr);
+  for (Impl::MemoryBlock &block : s.imageBlocks) {
+    if (block.memory != VK_NULL_HANDLE) gt4_hwd_vkFreeMemory(s.device, block.memory, nullptr);
+  }
   // IN-517: the rings and the descriptor pools, the largest objects, go with the renderer: a fixture makes dozens on one device.
   for (Buffer *buffer : {&s.staging, &s.vertices, &s.uniforms, &s.readback, &s.later, &s.glmTables}) {
     if (buffer->buffer) gt4_hwd_vkDestroyBuffer(s.device, buffer->buffer, nullptr);
@@ -3000,6 +3046,24 @@ bool Gpu::CopyImage(ImageId from, ImageId to, std::int32_t x0, std::int32_t y0, 
   region.extent = {static_cast<std::uint32_t>(right - left) * sc, static_cast<std::uint32_t>(bottom - top) * sc, 1};
   gt4_hwd_vkCmdCopyImage(s.cmd, source->image, VK_IMAGE_LAYOUT_GENERAL, destination->image, VK_IMAGE_LAYOUT_GENERAL,
                          1, &region);
+  s.after_op();
+  return true;
+}
+
+bool Gpu::ClearImage(ImageId id, std::uint32_t word, std::string &error) {
+  Impl &s = *impl_;
+  const Image *image = s.image_of(id);
+  if (!image) {
+    error = "CORE2 clears an image that does not exist";
+    return false;
+  }
+  if (!s.begin_recording(error)) return false;
+  s.outside_pass();
+  s.touch("clear image", {image}, {image}, 0, 0);
+  VkClearColorValue value{};
+  value.uint32[0] = word;
+  const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  gt4_hwd_vkCmdClearColorImage(s.cmd, image->image, VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
   s.after_op();
   return true;
 }

@@ -46,6 +46,12 @@ bool start(VkInstance instance, VkPhysicalDevice physical, VkDevice device, std:
            std::uint32_t queue_index, VkQueue queue, std::mutex &queue_mutex, VkQueue draw_queue, std::mutex *draw_queue_mutex);
 // True while a session exists (between start and stop).
 bool active();
+// The desktop window's rate while VR is active (GT4_VR_WINDOW, the F2 menu changes it live). Any thread.
+WindowRate window_rate();
+// True while the F2 menu is open: the window keeps updating (30 Hz) even with Desktop window Off, so it can be used from there.
+bool menu_open();
+// The F2 menu's "Other race cameras" (settings.hpp all_cameras_3d, live): every race camera head-tracked, or only the in-car ones.
+bool all_cameras_3d();
 
 // The F2 menu over the game's window too (the same panel as in the headset, centred): recorded by the window's present after the
 // picture, `target` in TRANSFER_DST_OPTIMAL. Nothing while the menu is closed.
@@ -62,6 +68,15 @@ struct NearLayers {
   // the HUD's, which the eye pictures keep flat. VK_NULL_HANDLE when not known.
   VkImage hud_pre = VK_NULL_HANDLE, hud_final = VK_NULL_HANDLE;
   std::uint32_t hud_width = 0, hud_height = 0;
+  // True: hud_pre and hud_final are the HUD drawn on its own over white and over black (the renderer's HUD layers): exact colours
+  // and see-through parts, no comparison needed.
+  bool hud_layers = false;
+  // With hud_layers: the display buffer just before the HUD (R32_UINT, layout GENERAL, hud_width x hud_height), the picture
+  // without its HUD: the game window draws the HUD again where it wants it (WindowHud). VK_NULL_HANDLE when not known.
+  VkImage hud_scene = VK_NULL_HANDLE;
+  // Single-pass stereo: the rear-view mirror's rectangle (x0, y0, x1, y1 as 0..1 of the picture, y down; x1 > x0 when there is
+  // one). The eye images leave it out; the eye pass shows the picture there as part of the HUD.
+  float overlay[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   std::uint32_t frame_id = 0;  // the hook's frame number of the eye images, else of the frame drawn last (HeadPose::frame_id); 0 unknown
   std::uint32_t frame_left = 0, frame_right = 0;  // each eye image's own frame number (alternate eyes: one frame apart); 0 unknown
 };
@@ -131,6 +146,13 @@ float shown_picture_ratio();
 // F2 GRAPHICS > Game window: the window fills its width with the head-tracked picture (cut at the top and bottom) instead of
 // fitting its height (bars at the sides). Only the window; the headset always gets the whole picture.
 bool window_fills_width();
+// The game window's size (the backend, when it presents): the window's own HUD (GT4_VR_WINDOW_HUD fit) fits in what it shows.
+void note_window_size(std::uint32_t width, std::uint32_t height);
+// GS thread, right after deliver_picture: the window's picture that delivery made (the picture with the game's HUD taken out and
+// drawn again for the window, GT4_VR_WINDOW_HUD; RGBA8, the delivered picture's size, layout GENERAL, written by a compute shader in
+// that delivery's submission on the rendering queue), or VK_NULL_HANDLE (the window shows the delivered picture as it is). Valid
+// until the next deliver_picture.
+VkImage window_picture();
 // Game thread, from the camera hook: a scene was drawn with a camera that is not head-tracked (a replay or chase camera); a
 // picture with no pose of its own then goes on the flat screen instead of keeping the last head-tracked pose.
 void note_scene_not_head_tracked();

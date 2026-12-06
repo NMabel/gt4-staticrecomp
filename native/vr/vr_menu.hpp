@@ -31,8 +31,10 @@ struct Values {
   float mip_bias[3] = {-2.0f, 0.0f, -1.75f};
   bool groups_tint = false;                    // tint the texture groups (a check)
   int aniso_choice = 0;                        // kAnisoChoices
+  bool all_cameras_3d = true;                  // every race camera in 3D, or only the in-car ones (settings.hpp)
   bool clear_windows = false;                  // GRAPHICS: leave the car's window glass out in the cockpit (settings.hpp)
   bool window_fill = false;                    // GRAPHICS: the game window fills its width with the VR picture (settings.hpp)
+  WindowHud window_hud = WindowHud::fit;       // GRAPHICS: how the game window shows the race HUD (settings.hpp)
   // OPTIMIZATIONS: how dual stereo draws the eyes (settings.hpp).
   EyeRender eye_render = EyeRender::single_pass;
   bool gs_thread = false;  // CoreGS records its GPU work on a thread of its own (GT4_CORE2_THREADED, experimental)
@@ -44,18 +46,20 @@ struct Values {
   std::uint32_t render_too_heavy = 0;   // the multiplier SteamVR could not keep up with at its current size (0: none)
   bool render_live = true;              // SteamVR reports changes while the game runs (else they apply at the next start)
   std::uint32_t render_headset_multiplier = 0;
+  std::uint32_t render_cap = 0;         // vr.ini's largest multiplier (GT4_VR_RESOLUTION; 0: none, "match"), shown in the row's title
   std::uint32_t render_picture_width = 0, render_picture_height = 0;  // the picture the headset needs (set_render)
   std::uint32_t render_eye_width = 0, render_eye_height = 0;          // each eye as sent to the headset (SteamVR's size)
   std::uint32_t render_multiplier_now = 0;
   std::uint32_t render_ceiling = 0;
   std::uint32_t render_native_width = 640, render_native_height = 448;
   Pacing pacing = Pacing::game;  // OPTIMIZATIONS: the headset's frame pacing (settings.hpp)
+  WindowRate window = WindowRate::half;  // OPTIMIZATIONS: the desktop window's rate while in VR (settings.hpp)
   // HUD: where the race HUD is shown and its panel's place in the car (settings.hpp).
   HudMode hud = HudMode::quad;
-  float hud_distance_m = 1.0f;
-  float hud_size = 0.55f;
+  float hud_distance_m = 1.3f;
+  float hud_width_m = 1.5f;
   float hud_x_m = 0.0f;
-  float hud_y_m = 0.0f;
+  float hud_y_m = -0.12f;
   // CAMERA SHAKE (settings.hpp, vr_shake.hpp): the head shake on or off and its strengths (1 = 100 %, 0 .. 2).
   bool shake = false;
   float shake_head = 0.6f, shake_sway = 0.6f, shake_engine = 0.6f, shake_bumps = 0.6f;
@@ -127,18 +131,18 @@ int aspect_choice_for(float ratio);
 // section has a title the cursor stops on: Right (or Cross) opens or closes it, Left closes it. Both start closed, so the menu
 // opens small: the two titles and Close.
 enum class Row {
-  distance, width, height, curve, shape, stereo, world_scale, pose_lead, recentre, calibrate,
-  hud_mode, hud_distance, hud_size, hud_x, hud_y,
-  render_scale, gen_mips, bias_road, bias_foliage, bias_cars, groups_tint, aniso, clear_windows, window_fill,
-  eye_render, pacing, gs_thread,
+  distance, width, height, curve, shape, stereo, all_cameras, world_scale, pose_lead, recentre, calibrate,
+  hud_mode, hud_distance, hud_width, hud_x, hud_y,
+  render_scale, gen_mips, bias_road, bias_foliage, bias_cars, groups_tint, aniso, clear_windows, window_fill, window_hud,
+  eye_render, pacing, window_rate, gs_thread,
   shake_on, shake_preset, shake_head, shake_sway, shake_engine, shake_bumps, shake_settle, shake_settle_speed, shake_corner, shake_cabin, close
 };
-inline constexpr int kRowCount = 38;
+inline constexpr int kRowCount = 41;
 
 // What one VBlank of input did.
 // calibrate: Cross on Calibrate camera (the menu closes; the caller starts the calibration of the camera in use).
 // (The render resolution row only shows SteamVR's resolution since 2026-11-27: it changes nothing.)
-enum class Change { none, layout, stereo, recentre, graphics, eye_render, layout_menu, closed, calibrate, pacing, hud, shake };  // layout_menu: a section opened or closed
+enum class Change { none, layout, stereo, recentre, graphics, eye_render, layout_menu, closed, calibrate, pacing, hud, shake, window };  // layout_menu: a section opened or closed
 
 // The DualShock 2 button bits of PadState::buttons (pressed = 1; controls.hpp).
 inline constexpr std::uint16_t kUp = 1u << 4, kRight = 1u << 5, kDown = 1u << 6, kLeft = 1u << 7;
@@ -190,6 +194,7 @@ class Menu {
     }
   }
   // How a change of the render resolution goes (vr_openxr.hpp note_resolution_change).
+  void set_render_cap(std::uint32_t cap) { values_.render_cap = cap; }
   void set_render_change(bool changing, std::uint32_t too_heavy, bool live) {
     values_.render_changing = changing;
     values_.render_too_heavy = too_heavy;

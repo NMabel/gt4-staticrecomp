@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -101,7 +102,7 @@ Settings parse(const std::function<const char *(const char *)> &lookup) {
     else throw std::invalid_argument(std::string("GT4_VR_HUD=") + v + ": expected quad, picture or off");
   }
   if (const char *v = lookup("GT4_VR_HUD_DISTANCE"); v && *v) s.hud_distance_m = parse_float("GT4_VR_HUD_DISTANCE", v, 0.3f, 5.0f);
-  if (const char *v = lookup("GT4_VR_HUD_SIZE"); v && *v) s.hud_size = parse_float("GT4_VR_HUD_SIZE", v, 0.1f, 1.5f);
+  if (const char *v = lookup("GT4_VR_HUD_WIDTH"); v && *v) s.hud_width_m = parse_float("GT4_VR_HUD_WIDTH", v, 0.3f, 4.0f);
   if (const char *v = lookup("GT4_VR_SHAKE"); v && *v) {
     if (std::strcmp(v, "1") == 0) s.shake = true;
     else if (std::strcmp(v, "0") == 0) s.shake = false;
@@ -118,10 +119,27 @@ Settings parse(const std::function<const char *(const char *)> &lookup) {
   if (const char *v = lookup("GT4_VR_SHAKE_CORNER"); v && *v) s.shake_corner = parse_float("GT4_VR_SHAKE_CORNER", v, 50.0f, 200.0f) / 100.0f;
   if (const char *v = lookup("GT4_VR_HUD_X"); v && *v) s.hud_x_m = parse_float("GT4_VR_HUD_X", v, -1.0f, 1.0f);
   if (const char *v = lookup("GT4_VR_HUD_Y"); v && *v) s.hud_y_m = parse_float("GT4_VR_HUD_Y", v, -1.0f, 1.0f);
+  if (const char *v = lookup("GT4_VR_ALL_CAMERAS_3D"); v && *v) {
+    if (std::strcmp(v, "1") == 0) s.all_cameras_3d = true;
+    else if (std::strcmp(v, "0") == 0) s.all_cameras_3d = false;
+    else throw std::invalid_argument(std::string("GT4_VR_ALL_CAMERAS_3D=") + v + ": expected 0 or 1");
+  }
+  if (const char *v = lookup("GT4_VR_GS_THREAD"); v && *v) {
+    if (std::strcmp(v, "launcher") == 0) s.gs_thread = -1;
+    else if (std::strcmp(v, "on") == 0) s.gs_thread = 1;
+    else if (std::strcmp(v, "off") == 0) s.gs_thread = 0;
+    else throw std::invalid_argument(std::string("GT4_VR_GS_THREAD=") + v + ": expected launcher, on or off");
+  }
   if (const char *v = lookup("GT4_VR_PACING"); v && *v) {
     if (std::strcmp(v, "game") == 0) s.pacing = Pacing::game;
     else if (std::strcmp(v, "refresh") == 0) s.pacing = Pacing::refresh;
     else throw std::invalid_argument(std::string("GT4_VR_PACING=") + v + ": expected game or refresh");
+  }
+  if (const char *v = lookup("GT4_VR_WINDOW"); v && *v) {
+    if (std::strcmp(v, "game") == 0 || std::strcmp(v, "60") == 0) s.window = WindowRate::game;  // 60: the word people try
+    else if (std::strcmp(v, "30") == 0) s.window = WindowRate::half;
+    else if (std::strcmp(v, "off") == 0) s.window = WindowRate::off;
+    else throw std::invalid_argument(std::string("GT4_VR_WINDOW=") + v + ": expected game, 30 or off");
   }
   if (const char *v = lookup("GT4_VR_POSE_LEAD"); v && *v) {
     s.pose_lead_ms = std::strcmp(v, "auto") == 0 ? Settings::kPoseLeadAuto
@@ -136,6 +154,12 @@ Settings parse(const std::function<const char *(const char *)> &lookup) {
     else if (std::strcmp(v, "0") == 0) s.window_fill = false;
     else throw std::invalid_argument(std::string("GT4_VR_WINDOW_FILL=") + v + ": expected 0 or 1");
   }
+  if (const char *v = lookup("GT4_VR_WINDOW_HUD"); v && *v) {
+    if (std::strcmp(v, "fit") == 0) s.window_hud = WindowHud::fit;
+    else if (std::strcmp(v, "headset") == 0) s.window_hud = WindowHud::headset;
+    else if (std::strcmp(v, "game") == 0) s.window_hud = WindowHud::game;
+    else throw std::invalid_argument(std::string("GT4_VR_WINDOW_HUD=") + v + ": expected fit, headset or game");
+  }
   if (const char *v = lookup("GT4_VR_CLEAR_WINDOWS"); v && *v) {
     if (std::strcmp(v, "1") == 0) s.clear_windows = true;
     else if (std::strcmp(v, "0") == 0) s.clear_windows = false;
@@ -146,6 +170,18 @@ Settings parse(const std::function<const char *(const char *)> &lookup) {
     const int n = static_cast<int>(parse_float("GT4_VR_ANISO", v, 0.0f, 16.0f));
     if (n != 0 && n != 2 && n != 4 && n != 8 && n != 16) throw std::invalid_argument("GT4_VR_ANISO must be 0, 2, 4, 8 or 16");
     s.aniso = n;
+  }
+  if (const char *v = lookup("GT4_VR_RESOLUTION"); v && *v) {
+    if (std::strcmp(v, "match") == 0) {
+      s.resolution_max = Settings::kResolutionMatch;
+    } else {
+      char *end = nullptr;
+      const long n = std::strtol(v, &end, 10);
+      if (end == v || *end != '\0' || n < 1 || n > Settings::kResolutionMax) {
+        throw std::invalid_argument(std::string("GT4_VR_RESOLUTION=") + v + ": expected match or a whole number from 1 to 8");
+      }
+      s.resolution_max = static_cast<int>(n);
+    }
   }
   if (const char *v = lookup("GT4_VR_RENDER_SCALE"); v && *v) {
     if (std::strcmp(v, "launcher") == 0) {
@@ -190,6 +226,14 @@ std::uint32_t render_multiplier(std::uint32_t width, std::uint32_t height, int r
   std::uint32_t k = std::max<std::uint32_t>(static_cast<std::uint32_t>(needed), 1u);
   if (needed > 0.0 && static_cast<double>(k + 1) / needed < needed / static_cast<double>(k)) ++k;
   return std::clamp<std::uint32_t>(k, 1u, std::max<std::uint32_t>(ceiling, 1u));
+}
+
+const char *window_rate_name(WindowRate rate) {
+  return rate == WindowRate::game ? "game" : rate == WindowRate::half ? "30" : "off";
+}
+
+const char *window_hud_name(WindowHud mode) {
+  return mode == WindowHud::fit ? "fit" : mode == WindowHud::headset ? "headset" : "game";
 }
 
 const char *eye_render_name(EyeRender mode) {
@@ -237,6 +281,80 @@ std::function<const char *(const char *)> with_config_file(const std::function<c
   };
 }
 
+std::string drop_invalid_config_lines(const std::string &file_text, std::vector<std::string> &dropped) {
+  std::string kept;
+  std::size_t start = 0;
+  while (start < file_text.size()) {
+    std::size_t end = file_text.find('\n', start);
+    const bool has_newline = end != std::string::npos;
+    if (!has_newline) end = file_text.size();
+    const std::string raw = file_text.substr(start, end - start);
+    start = end + 1;
+    std::string line = raw;
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();  // as with_config_file reads it
+    bool keep = true;
+    const std::size_t equals = line.find('=');
+    if (!line.empty() && line[0] != '#' && equals != std::string::npos && line.rfind("GT4_VR_", 0) == 0) {
+      const std::string name = line.substr(0, equals);
+      const std::string value = line.substr(equals + 1);
+      try {
+        parse([&](const char *asked) -> const char * {
+          if (name == asked) return value.c_str();
+          return std::strcmp(asked, "GT4_VR") == 0 ? "1" : nullptr;
+        });
+      } catch (const std::invalid_argument &refusal) {
+        std::string reason = refusal.what();
+        const std::string prefix = line + ": ";
+        if (reason.rfind(prefix, 0) == 0) reason = reason.substr(prefix.size());
+        dropped.push_back(line + " (" + reason + ")");
+        keep = false;
+      }
+    }
+    if (keep) {
+      kept += raw;
+      if (has_newline) kept += '\n';
+    }
+  }
+  return kept;
+}
+
+namespace {
+// The path as settings() reads it (std::ifstream of the getenv string: the system code page on Windows), so the file written is
+// the one read at the next start, also in a folder whose name has non-ASCII characters.
+std::filesystem::path path_from_utf8(const std::string &text) { return std::filesystem::path(text); }
+}  // namespace
+
+bool write_config_file(const std::string &path, const std::string &text, std::string &error) {
+  const std::filesystem::path target = path_from_utf8(path);
+  const std::filesystem::path temporary = path_from_utf8(path + ".tmp");
+  std::error_code ignored;
+  {
+    std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      error = "cannot create " + path + ".tmp";
+      return false;
+    }
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    out.flush();
+    const bool written = static_cast<bool>(out);
+    out.close();
+    if (!written || out.fail()) {
+      error = "cannot write " + path + ".tmp (disk full?)";
+      out.clear();
+      std::filesystem::remove(temporary, ignored);
+      return false;
+    }
+  }
+  std::error_code rename_error;
+  std::filesystem::rename(temporary, target, rename_error);  // replaces an existing file (also on Windows)
+  if (rename_error) {
+    error = "cannot replace " + path + ": " + rename_error.message();
+    std::filesystem::remove(temporary, ignored);
+    return false;
+  }
+  return true;
+}
+
 std::string config_file_text(const Settings &s) {
   char text[900];
   std::snprintf(text, sizeof text,
@@ -249,8 +367,11 @@ std::string config_file_text(const Settings &s) {
   char line[64];
   out += std::string("GT4_VR_EYE_RENDER=") + eye_render_name(s.eye_render) + "\n";
   out += std::string("GT4_VR_PACING=") + (s.pacing == Pacing::game ? "game" : "refresh") + "\n";
+  out += s.all_cameras_3d ? "GT4_VR_ALL_CAMERAS_3D=1\n" : "GT4_VR_ALL_CAMERAS_3D=0\n";
+  out += std::string("GT4_VR_GS_THREAD=") + (s.gs_thread < 0 ? "launcher" : s.gs_thread ? "on" : "off") + "\n";
+  out += std::string("GT4_VR_WINDOW=") + window_rate_name(s.window) + "\n";
   out += std::string("GT4_VR_HUD=") + (s.hud == HudMode::quad ? "quad" : s.hud == HudMode::picture ? "picture" : "off") + "\n";
-  std::snprintf(line, sizeof line, "GT4_VR_HUD_DISTANCE=%.2f\nGT4_VR_HUD_SIZE=%.2f\n", s.hud_distance_m, s.hud_size);
+  std::snprintf(line, sizeof line, "GT4_VR_HUD_DISTANCE=%.2f\nGT4_VR_HUD_WIDTH=%.2f\n", s.hud_distance_m, s.hud_width_m);
   out += line;
   std::snprintf(line, sizeof line, "GT4_VR_HUD_X=%.2f\nGT4_VR_HUD_Y=%.2f\n", s.hud_x_m, s.hud_y_m);
   out += line;
@@ -284,12 +405,19 @@ std::string config_file_text(const Settings &s) {
   }
   out += s.clear_windows ? "GT4_VR_CLEAR_WINDOWS=1\n" : "GT4_VR_CLEAR_WINDOWS=0\n";
   out += s.window_fill ? "GT4_VR_WINDOW_FILL=1\n" : "GT4_VR_WINDOW_FILL=0\n";
+  out += std::string("GT4_VR_WINDOW_HUD=") + window_hud_name(s.window_hud) + "\n";
   if (s.mip_groups_tint >= 0) {
     std::snprintf(line, sizeof line, "GT4_VR_MIP_GROUPS_TINT=%d\n", s.mip_groups_tint);
     out += line;
   }
   if (s.aniso >= 0) {
     std::snprintf(line, sizeof line, "GT4_VR_ANISO=%d\n", s.aniso);
+    out += line;
+  }
+  if (s.resolution_max == Settings::kResolutionMatch) {
+    out += "GT4_VR_RESOLUTION=match\n";
+  } else {
+    std::snprintf(line, sizeof line, "GT4_VR_RESOLUTION=%d\n", s.resolution_max);
     out += line;
   }
   if (s.render_scale == Settings::kRenderScaleLauncher) {
@@ -312,8 +440,15 @@ const Settings &settings() {
     try {
       std::string file_text;
       if (const char *path = std::getenv("GT4_VR_CONFIG_FILE"); path && *path) {
+        // A file that cannot be opened reads as empty (the defaults); a bad line in it is skipped with a warning. Only the
+        // environment is strict.
         std::ifstream file(path, std::ios::binary);
         file_text.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+        std::vector<std::string> dropped;
+        file_text = drop_invalid_config_lines(file_text, dropped);
+        for (const std::string &line : dropped) {
+          std::fprintf(stderr, "[vr] vr.ini: ignored %s; the default is used\n", line.c_str());
+        }
       }
       return parse(with_config_file([](const char *name) { return std::getenv(name); }, file_text));
     } catch (const std::invalid_argument &refusal) {

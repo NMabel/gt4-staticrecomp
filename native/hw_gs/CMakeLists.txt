@@ -157,7 +157,19 @@ if(GT4_OPENXR_SDK)
         COMMAND "${GT4_HW_GLSLANG}" -V --target-env vulkan1.2 --vn vr_stereo_spv -o "${GT4_VR_STEREO_SPV}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/../vr/vr_stereo.comp"
         DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../vr/vr_stereo.comp" VERBATIM)
-    add_library(gt4_vr_openxr STATIC ../vr/vr_openxr.cpp ../vr/vr_stereo.cpp "${GT4_VR_STEREO_SPV}")
+    # The eye resample pass (vr_resample.comp): eyes -> swapchain image in one compute pass (2026-12-03).
+    set(GT4_VR_RESAMPLE_SPV "${CMAKE_CURRENT_BINARY_DIR}/vr/vr_resample_spv.h")
+    add_custom_command(OUTPUT "${GT4_VR_RESAMPLE_SPV}"
+        COMMAND "${GT4_HW_GLSLANG}" -V --target-env vulkan1.2 --vn vr_resample_spv -o "${GT4_VR_RESAMPLE_SPV}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/../vr/vr_resample.comp"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../vr/vr_resample.comp" VERBATIM)
+    # The game window's own HUD (vr_window.comp, GT4_VR_WINDOW_HUD; 2026-12-04).
+    set(GT4_VR_WINDOW_SPV "${CMAKE_CURRENT_BINARY_DIR}/vr/vr_window_spv.h")
+    add_custom_command(OUTPUT "${GT4_VR_WINDOW_SPV}"
+        COMMAND "${GT4_HW_GLSLANG}" -V --target-env vulkan1.2 --vn vr_window_spv -o "${GT4_VR_WINDOW_SPV}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/../vr/vr_window.comp"
+        DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../vr/vr_window.comp" VERBATIM)
+    add_library(gt4_vr_openxr STATIC ../vr/vr_openxr.cpp ../vr/vr_stereo.cpp "${GT4_VR_STEREO_SPV}" "${GT4_VR_RESAMPLE_SPV}" "${GT4_VR_WINDOW_SPV}")
     target_include_directories(gt4_vr_openxr PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/vr")
     target_include_directories(gt4_vr_openxr PUBLIC ../vr "${GT4_OPENXR_SDK}/include" "${GT4_HW_VULKAN_SDK}/Include")
     target_link_libraries(gt4_vr_openxr PUBLIC gt4_vr_settings gdi32 "${GT4_OPENXR_SDK}/x64/lib/openxr_loader.lib" delayimp

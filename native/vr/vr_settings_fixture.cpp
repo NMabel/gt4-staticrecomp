@@ -3,9 +3,13 @@
 
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -72,6 +76,22 @@ int main() {
   check(!unset.clear_windows && parse_with({{"GT4_VR_CLEAR_WINDOWS", "1"}}).clear_windows && refuses({{"GT4_VR_CLEAR_WINDOWS", "2"}}) &&
             config_file_text(parse_with({{"GT4_VR_CLEAR_WINDOWS", "1"}})).find("GT4_VR_CLEAR_WINDOWS=1") != std::string::npos,
         "the clear windows choice is off by default, reads and is saved");
+  check(unset.resolution_max == 3 && parse_with({{"GT4_VR_RESOLUTION", "5"}}).resolution_max == 5 &&
+            parse_with({{"GT4_VR_RESOLUTION", "match"}}).resolution_max == gt4::vr::Settings::kResolutionMatch &&
+            refuses({{"GT4_VR_RESOLUTION", "0"}}) && refuses({{"GT4_VR_RESOLUTION", "9"}}) && refuses({{"GT4_VR_RESOLUTION", "3x"}}) &&
+            config_file_text(unset).find("GT4_VR_RESOLUTION=3") != std::string::npos &&
+            config_file_text(parse_with({{"GT4_VR_RESOLUTION", "match"}})).find("GT4_VR_RESOLUTION=match") != std::string::npos,
+        "GT4_VR_RESOLUTION: the largest render multiplier is 3 by default, 1 to 8 or match (no largest) when asked, and it is saved");
+  check(unset.all_cameras_3d && !parse_with({{"GT4_VR_ALL_CAMERAS_3D", "0"}}).all_cameras_3d &&
+            parse_with({{"GT4_VR_ALL_CAMERAS_3D", "1"}}).all_cameras_3d && refuses({{"GT4_VR_ALL_CAMERAS_3D", "2"}}) &&
+            config_file_text(parse_with({{"GT4_VR_ALL_CAMERAS_3D", "0"}})).find("GT4_VR_ALL_CAMERAS_3D=0") != std::string::npos,
+        "GT4_VR_ALL_CAMERAS_3D: every race camera in 3D by default, 0 the 2D screen for the others, anything else refused");
+  check(unset.gs_thread == -1 && parse_with({{"GT4_VR_GS_THREAD", "on"}}).gs_thread == 1 &&
+            parse_with({{"GT4_VR_GS_THREAD", "off"}}).gs_thread == 0 &&
+            parse_with({{"GT4_VR_GS_THREAD", "launcher"}}).gs_thread == -1 && refuses({{"GT4_VR_GS_THREAD", "1"}}) &&
+            config_file_text(unset).find("GT4_VR_GS_THREAD=launcher") != std::string::npos &&
+            config_file_text(parse_with({{"GT4_VR_GS_THREAD", "on"}})).find("GT4_VR_GS_THREAD=on") != std::string::npos,
+        "GT4_VR_GS_THREAD: as the launcher by default, on or off when asked, and it is saved");
   check(!unset.shake && std::fabs(unset.shake_head - 0.6f) < 1e-4f && std::fabs(unset.shake_sway - 0.6f) < 1e-4f, "the head shake is off by default, at the Subtle levels (60 %)");
   {
     const gt4::vr::Settings shaken = parse_with({{"GT4_VR_SHAKE", "1"}, {"GT4_VR_SHAKE_HEAD", "50"}, {"GT4_VR_SHAKE_BUMPS", "180"}});
@@ -171,8 +191,33 @@ int main() {
                                                    gt4::vr::config_file_text(chosen))).pacing == gt4::vr::Pacing::refresh,
           "the saved headset pacing reads back");
   }
-  check(unset.hud == gt4::vr::HudMode::quad && unset.hud_distance_m == 1.0f && unset.hud_size == 0.55f && unset.hud_x_m == 0.0f &&
-            unset.hud_y_m == 0.0f, "the HUD is a panel in the car by default, 1 m away");
+  // The desktop window while in VR (2026-12-03): 30 Hz by default, game | 30 | off, saved and read back.
+  check(unset.window == gt4::vr::WindowRate::half, "the desktop window runs at 30 Hz in VR by default");
+  check(unset.window_hud == gt4::vr::WindowHud::fit && parse_with({{"GT4_VR_WINDOW_HUD", "headset"}}).window_hud == gt4::vr::WindowHud::headset &&
+            parse_with({{"GT4_VR_WINDOW_HUD", "game"}}).window_hud == gt4::vr::WindowHud::game && refuses({{"GT4_VR_WINDOW_HUD", "panel"}}),
+        "GT4_VR_WINDOW_HUD: fit (default), headset or game");
+  {
+    gt4::vr::Settings chosen;
+    chosen.window_hud = gt4::vr::WindowHud::headset;
+    check(gt4::vr::parse(gt4::vr::with_config_file([](const char *) -> const char * { return nullptr; },
+                                                   gt4::vr::config_file_text(chosen))).window_hud == gt4::vr::WindowHud::headset,
+          "the saved window HUD choice reads back");
+  }
+  check(parse_with({{"GT4_VR_WINDOW", "game"}}).window == gt4::vr::WindowRate::game &&
+            parse_with({{"GT4_VR_WINDOW", "off"}}).window == gt4::vr::WindowRate::off && parse_with({{"GT4_VR_WINDOW", "60"}}).window == gt4::vr::WindowRate::game && refuses({{"GT4_VR_WINDOW", "fast"}}),
+        "desktop window rate read");
+  {
+    gt4::vr::Settings chosen;
+    chosen.window = gt4::vr::WindowRate::game;
+    check(gt4::vr::parse(gt4::vr::with_config_file([](const char *) -> const char * { return nullptr; },
+                                                   gt4::vr::config_file_text(chosen))).window == gt4::vr::WindowRate::game,
+          "the saved desktop window rate reads back");
+  }
+  check(unset.hud == gt4::vr::HudMode::quad && unset.hud_distance_m == 1.3f && unset.hud_width_m == 1.5f && unset.hud_x_m == 0.0f &&
+            unset.hud_y_m == -0.12f, "the HUD is a panel in the car by default: 1.5 m wide, 1.3 m ahead, 12 cm below eye level");
+  check(std::fabs(parse_with({{"GT4_VR_HUD_WIDTH", "2.25"}}).hud_width_m - 2.25f) < 1e-4f && refuses({{"GT4_VR_HUD_WIDTH", "0.1"}}) &&
+            refuses({{"GT4_VR_HUD_WIDTH", "5"}}), "the HUD width is read in metres (0.3 .. 4)");
+  check(parse_with({{"GT4_VR_HUD_SIZE", "0.20"}}).hud_width_m == 1.5f, "the old HUD size (a share of the view) is no longer read");
   check(parse_with({{"GT4_VR_HUD", "off"}}).hud == gt4::vr::HudMode::off && parse_with({{"GT4_VR_HUD", "picture"}}).hud == gt4::vr::HudMode::picture &&
             refuses({{"GT4_VR_HUD", "head"}}), "HUD mode read (there is no head-locked HUD)");
   check(refuses({{"GT4_VR_HUD_DISTANCE", "0.1"}}) && refuses({{"GT4_VR_HUD_X", "2"}}), "HUD placement outside its ranges is refused");
@@ -180,12 +225,12 @@ int main() {
     gt4::vr::Settings chosen;
     chosen.hud = gt4::vr::HudMode::off;
     chosen.hud_distance_m = 1.4f;
-    chosen.hud_size = 0.7f;
+    chosen.hud_width_m = 2.1f;
     chosen.hud_x_m = -0.12f;
     chosen.hud_y_m = 0.08f;
     const auto back = gt4::vr::parse(gt4::vr::with_config_file([](const char *) -> const char * { return nullptr; },
                                                                 gt4::vr::config_file_text(chosen)));
-    check(back.hud == gt4::vr::HudMode::off && std::fabs(back.hud_distance_m - 1.4f) < 1e-4f && std::fabs(back.hud_size - 0.7f) < 1e-4f &&
+    check(back.hud == gt4::vr::HudMode::off && std::fabs(back.hud_distance_m - 1.4f) < 1e-4f && std::fabs(back.hud_width_m - 2.1f) < 1e-4f &&
               std::fabs(back.hud_x_m + 0.12f) < 1e-4f && std::fabs(back.hud_y_m - 0.08f) < 1e-4f,
           "the saved HUD placement reads back");
   }
@@ -200,6 +245,74 @@ int main() {
     const auto back = gt4::vr::parse(gt4::vr::with_config_file([](const char *) -> const char * { return nullptr; },
                                                                 gt4::vr::config_file_text(chosen)));
     check(back.render_scale == 75, "the saved render resolution reads back");
+  }
+  // A bad line in vr.ini is skipped with a reason, the rest is used; the environment stays strict.
+  {
+    const std::string text = "GT4_VR_PACING=ref\nGT4_VR_SCREEN_DISTANCE=abc\nGT4_VR_SCREEN_CURVE=0.4\r\n# note\nGT4_VR_HUD=picture\n";
+    std::vector<std::string> dropped;
+    const std::string cleaned = gt4::vr::drop_invalid_config_lines(text, dropped);
+    check(dropped.size() == 2, "vr.ini: the two bad lines are dropped");
+    const auto lenient = gt4::vr::parse(gt4::vr::with_config_file([](const char *) -> const char * { return nullptr; }, cleaned));
+    check(lenient.screen_curve == 0.4f && lenient.hud == gt4::vr::HudMode::picture && lenient.pacing == gt4::vr::Pacing::game &&
+              lenient.screen_distance_m == 2.5f && cleaned.find("# note") != std::string::npos,
+          "vr.ini: the valid lines keep their values, the bad ones fall back to the defaults");
+    std::vector<std::string> none;
+    check(gt4::vr::drop_invalid_config_lines("GT4_VR_STEREO=mono\nGT4_VR_HUD_DIST", none).find("GT4_VR_HUD_DIST") != std::string::npos &&
+              none.empty(),
+          "vr.ini: a truncated last line is ignored without error");
+    std::vector<std::string> cut;
+    const std::string half = gt4::vr::drop_invalid_config_lines("GT4_VR_STEREO=mono\nGT4_VR_HUD=pic", cut);
+    check(cut.size() == 1 && half == "GT4_VR_STEREO=mono\n", "vr.ini: a value cut short that is no longer valid is dropped");
+    check(refuses({{"GT4_VR_PACING", "ref"}}), "an invalid environment value still refuses to start");
+  }
+  // Everything the menu saves passes the filter whole (a line checked on its own must not be refused for want of another), also the
+  // owner's vr.ini of 2026-12-03.
+  {
+    gt4::vr::Settings saved;
+    saved.pose_lead_ms = 20;
+    saved.gen_mips = 1;
+    saved.mip_bias_road = -3.0f;
+    saved.aniso = 8;
+    saved.camera_offset[18][0] = 0.005f;
+    saved.camera_offset[18][2] = 0.0375f;
+    std::vector<std::string> from_defaults, from_saved, from_owner;
+    gt4::vr::drop_invalid_config_lines(gt4::vr::config_file_text(gt4::vr::Settings{}), from_defaults);
+    gt4::vr::drop_invalid_config_lines(gt4::vr::config_file_text(saved), from_saved);
+    gt4::vr::drop_invalid_config_lines(
+        "GT4_VR_STEREO=dual\nGT4_VR_SCREEN_DISTANCE=2.60\nGT4_VR_SCREEN_WIDTH=4.00\nGT4_VR_SCREEN_HEIGHT=0.00\nGT4_VR_SCREEN_CURVE=0.00\n"
+        "GT4_VR_SCREEN_ASPECT=auto\nGT4_VR_FOV_CORRECTION=1.000\nGT4_VR_WORLD_SCALE=1.150\nGT4_VR_EYE_RENDER=full\nGT4_VR_PACING=refresh\n"
+        "GT4_VR_HUD=quad\nGT4_VR_HUD_DISTANCE=2.00\nGT4_VR_HUD_SIZE=0.20\nGT4_VR_HUD_X=0.00\nGT4_VR_HUD_Y=0.00\nGT4_VR_SHAKE=0\n"
+        "GT4_VR_SHAKE_HEAD=100\nGT4_VR_SHAKE_SWAY=100\nGT4_VR_SHAKE_ENGINE=100\nGT4_VR_SHAKE_BUMPS=100\nGT4_VR_SHAKE_SETTLE=100\n"
+        "GT4_VR_SHAKE_SETTLE_SPEED=200\nGT4_VR_SHAKE_CORNER=50\nGT4_VR_SHAKE_CABIN=0\nGT4_VR_POSE_LEAD=auto\nGT4_VR_GEN_MIPS=1\n"
+        "GT4_VR_MIP_BIAS_ROAD=-3.00\nGT4_VR_MIP_BIAS_FOLIAGE=0.00\nGT4_VR_MIP_BIAS_CARS=0.00\nGT4_VR_CLEAR_WINDOWS=1\nGT4_VR_WINDOW_FILL=1\n"
+        "GT4_VR_MIP_GROUPS_TINT=0\nGT4_VR_ANISO=0\nGT4_VR_RENDER_SCALE=100\nGT4_VR_CAMERA_OFFSET_18=0.0050,-0.0075,0.0375\n",
+        from_owner);
+    for (const auto *list : {&from_defaults, &from_saved, &from_owner}) {
+      for (const std::string &line : *list) std::printf("  dropped: %s\n", line.c_str());
+    }
+    check(from_defaults.empty() && from_saved.empty() && from_owner.empty(), "vr.ini: every line the menu saves is kept");
+  }
+  // write_config_file: atomic replace, no temporary file left behind.
+  {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "gt4_vr_settings_fixture";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    const std::string path = (dir / "vr.ini").string();
+    std::string error;
+    auto read_all = [&]() {
+      std::ifstream in(path, std::ios::binary);
+      return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    check(gt4::vr::write_config_file(path, "GT4_VR_STEREO=mono\n", error) && read_all() == "GT4_VR_STEREO=mono\n",
+          "write_config_file writes a file that reads back exactly");
+    check(gt4::vr::write_config_file(path, "GT4_VR_STEREO=dual\nGT4_VR_HUD=off\n", error) && read_all() == "GT4_VR_STEREO=dual\nGT4_VR_HUD=off\n",
+          "write_config_file replaces an existing file");
+    check(!fs::exists(path + ".tmp", ec), "write_config_file leaves no .tmp behind");
+    check(!gt4::vr::write_config_file((dir / "missing_dir" / "vr.ini").string(), "x", error) && !error.empty(),
+          "write_config_file reports a failure");
+    fs::remove_all(dir, ec);
   }
   if (failures == 0) std::printf("PASS: vr settings\n");
   return failures == 0 ? 0 : 1;

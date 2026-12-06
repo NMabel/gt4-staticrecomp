@@ -184,6 +184,15 @@ struct GpuFrame {
     std::uint64_t hudFinalImage = 0;
     std::uint32_t hudWidth = 0;
     std::uint32_t hudHeight = 0;
+    // True: hudPreImage and hudFinalImage are instead the HUD drawn on its own over white and over black (the HUD layers).
+    bool hudLayers = false;
+    // With hudLayers: the display buffer just before the HUD was drawn (R32_UINT GS words, layout GENERAL, hudWidth x hudHeight),
+    // the picture without its HUD, for the game window's own HUD (vr_window.comp). 0 when not known.
+    std::uint64_t hudSceneImage = 0;
+    // PC VR single-pass stereo: the rear-view mirror's rectangle in the eye pair (0..1 of the picture, x right, y down; x1 > x0
+    // when there is one). The eye images do not have it (the left eye got back what was under it, the right eye never drew it):
+    // the VR pass shows the game's picture there, as part of the HUD (2026-12-05).
+    float overlayX0 = 0.0f, overlayY0 = 0.0f, overlayX1 = 0.0f, overlayY1 = 0.0f;
 };
 
 struct FrameOutput {

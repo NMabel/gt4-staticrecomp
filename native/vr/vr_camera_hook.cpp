@@ -67,6 +67,9 @@ void write_current_matrix(ps2::Cpu &c, const cam::Matrix &m) {
     for (int i = 0; i < 4; ++i) c.vu0.vf[28 + j].w[i] = std::bit_cast<std::uint32_t>(m[j][i]);
 }
 
+// The in-car camera mounts (Spec II: 6 bonnet, 7 roof, 18 cockpit, 20 raised); 0 and 1 are the chase views.
+bool in_car_mount(std::uint32_t mount) { return mount == 6 || mount == 7 || mount == 18 || mount == 20; }
+
 // The active race camera when it is an on-board camera (0 otherwise). `manager` = s3 at both call sites.
 std::uint32_t onboard_camera(const Addresses &a, std::uint32_t manager, std::uint32_t &mount, bool any_mount = false) {
   if (manager == 0 || manager >= ps2::kRamSize) return 0;
@@ -75,9 +78,10 @@ std::uint32_t onboard_camera(const Addresses &a, std::uint32_t manager, std::uin
   const std::uint32_t camera = ps2::ld32(manager + index * a.record_stride + a.record_camera);
   if (camera == 0 || camera >= ps2::kRamSize || ps2::ld32(camera) != a.onboard_vtable) return 0;
   mount = ps2::ld32(camera + a.mount_offset);
-  // The chase views (mounts 0 and 1) are CameraOnBoard objects too (first headset test, 2026-11-24): only the in-car
-  // mounts are head-tracked; the chase views stay on the virtual screen.
-  if (!any_mount && mount != 6 && mount != 7 && mount != 18 && mount != 20) return 0;
+  // The chase views (mounts 0 and 1) are CameraOnBoard objects too (first headset test, 2026-11-24). With the F2 menu's "Other
+  // race cameras" on 3D (the default, owner 2026-12-05) every mount is head-tracked; on 2D only the in-car ones, the chase views
+  // stay on the virtual screen.
+  if (!any_mount && !gt4::vr::all_cameras_3d() && !in_car_mount(mount)) return 0;
   return camera;
 }
 
@@ -652,7 +656,9 @@ void before_scene_projection_multiply(ps2::Cpu &c) {
   {
     // The head shake: the game's camera is turned by the car's road, engine and bumps (the picture is still shown with the real
     // head pose, so the shake is part of the picture). Moved on once a frame, by the game's own pass.
-    const gt4::vr::ShakeLevels shake = gt4::vr::shake_levels();
+    // In the car only: a chase view is not shaken by the car's road.
+    gt4::vr::ShakeLevels shake = gt4::vr::shake_levels();
+    if (!in_car_mount(mount)) shake.on = false;
     if (g_eye_pass == 0) shake_frame(camera, shake);
     if (shake.on) turn_by_shake(head.orientation);
   }
@@ -688,7 +694,8 @@ void before_scene_projection_multiply(ps2::Cpu &c) {
   write_current_matrix(c, cam::scale_projection(before, factors.x, factors.y));
   g_frame_head = head;
   g_frame_head_taken = true;
-  hwgs::core2::tuning::cockpit_view.store(1, std::memory_order_relaxed);
+  // The cockpit's extras (the forced rear-view mirror, the clear windows) stay in the car; a chase view is head-tracked without them.
+  hwgs::core2::tuning::cockpit_view.store(in_car_mount(mount) ? 1 : 0, std::memory_order_relaxed);
   static std::uint32_t logged_mount = 0xFFFFFFFFu;
   static float logged_correction = 0.0f;
   if (mount != logged_mount || correction != logged_correction) {
@@ -959,6 +966,30 @@ bool before_world_pass(ps2::Cpu &c) {
 #else
   (void)c;
   return false;
+#endif
+}
+
+// After the race scene pass asks its race object whether to draw the rear-view mirror (Spec II: the jalr at 0x001EB5C8, method
+// +0x3D0 of the object's table at +0x64; v0 0 skips the mirror block, 0x001EB630 onwards, which places the mirror 260 frame pixels
+// wide at the top centre). The game says yes only in the bumper view. In a head-tracked VR view (cockpit_view) the answer is yes
+// too, so the mirror is drawn there, from the game's own pass only (not the near-layer passes). GT4_VR_MIRROR=0: the game's answer.
+void after_mirror_query(ps2::Cpu &c) {
+#ifdef GT4_VR_OPENXR
+  static const bool wanted = [] {
+    const char *v = std::getenv("GT4_VR_MIRROR");
+    return !(v && std::strcmp(v, "0") == 0);
+  }();
+  if (!wanted || g_eye_pass != 0) return;
+  if (hwgs::core2::tuning::cockpit_view.load(std::memory_order_relaxed) == 0) return;
+  // The mirror is drawn at the game's own rate (every step, as on the monitor).
+  c.r[2].d[0] = 1;
+  static std::uint64_t forced = 0;
+  if (++forced == 1 || forced % 3600 == 0) {
+    std::fprintf(stderr, "[vr] rear-view mirror: drawn in the head-tracked view at the game's rate (%llu frames)\n",
+                 static_cast<unsigned long long>(forced));
+  }
+#else
+  (void)c;
 #endif
 }
 

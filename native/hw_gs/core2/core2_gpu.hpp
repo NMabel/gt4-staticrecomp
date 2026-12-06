@@ -184,6 +184,8 @@ public:
     // Copies a native rectangle of one image into another at the same position, at scale (2.4a, same format class).
     bool CopyImage(ImageId from, ImageId to, std::int32_t x0, std::int32_t y0, std::int32_t x1, std::int32_t y1,
                    std::string &error);
+    // Sets every word of an image to `word` (PC VR: the HUD layers, one cleared black and one white).
+    bool ClearImage(ImageId id, std::uint32_t word, std::string &error);
 
     // Texture atlas (1x, decoded RGBA8 texels from GS memory). Allocate returns false when the atlas is full; the
     // caller then forgets every cached place and calls ResetAtlas.

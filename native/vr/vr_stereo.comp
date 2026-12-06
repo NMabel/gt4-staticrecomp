@@ -25,6 +25,7 @@ layout(set = 0, binding = 8, r32ui) uniform readonly uimage2D hud_pre;
 layout(set = 0, binding = 9, r32ui) uniform readonly uimage2D hud_final;
 
 layout(set = 0, binding = 10, r32ui) uniform readonly uimage2D near_colour_centre;
+// The rear-view mirror's last picture (W x H, only its rectangle is used), kept by the pass between pictures.
 // The HUD on its own (W x H, hud_out != 0): the picture's HUD pixels, see-through (alpha 0, black) everywhere else. SteamVR shows it
 // as a quad in the car (vr_openxr.cpp), so the eyes are left without it.
 layout(set = 0, binding = 11, rgba8) uniform writeonly image2D hud_image;
@@ -41,24 +42,42 @@ layout(push_constant) uniform Constants {
   int near_width;     // the near layers' size
   int near_height;
   int near_clear;     // the near layers' depth word where nothing was drawn
-  int has_hud;        // 1 when hud_pre and hud_final hold this frame's display buffer
+  int has_hud;        // 1 when hud_pre and hud_final hold this frame's display buffer; 2 when they hold the HUD layers instead
   int hud_width;
   int hud_height;
   int debug;          // GT4_VR_DEBUG: 1 shows the near layers' coverage in magenta, 2 the near colour alone
   int full_eyes;      // 1: the eye passes hold the whole scene, they win wherever they drew something
   int hud_out;        // 1: the HUD is not drawn into the eyes but written to hud_image (a quad, or no HUD at all)
+  // The rear-view mirror (single-pass stereo, 2026-12-05): its rectangle, 0..1 of the picture (x1 <= x0: none). The eye images
+  // leave it out; it is part of the HUD, from the picture (on the panel with hud_out, else flat in both eyes like the HUD).
+  float overlay_x0, overlay_y0, overlay_x1, overlay_y1;
+  float overlay_squeeze;  // 4/3 over the HUD panel's aspect (1: a 4:3 panel); the mirror is shown 260/640 of the picture times this wide
 } c;
+
+// The rear-view mirror's pixel: the game's picture inside the mirror's rectangle (only read there).
+vec4 mirror_pixel(int x, int y) { return imageLoad(picture, ivec2(x, y)); }
+
+bool overlay_at(int x, int y) {
+  if (c.overlay_x1 <= c.overlay_x0) return false;
+  const vec2 p = (vec2(x, y) + 0.5) / vec2(float(c.width), float(c.height));
+  return p.x >= c.overlay_x0 && p.x < c.overlay_x1 && p.y >= c.overlay_y0 && p.y < c.overlay_y1;
+}
 
 ivec2 near_coord(int x, int y) {
   return clamp(ivec2((float(x) + 0.5) * float(c.near_width) / float(c.width), (float(y) + 0.5) * float(c.near_height) / float(c.height)),
                ivec2(0), ivec2(c.near_width - 1, c.near_height - 1));
 }
 
+// has_hud 2 (the HUD layers): hud_pre is the HUD drawn on its own over white (PSMCT16 0x7FFF), hud_final over black (0x0000).
+const uint kHudWhite = 0x7FFFu;
+
 // True where the HUD drew over the picture pixel (x, y).
 bool hud_at(int x, int y) {
+  if (overlay_at(x, y)) return true;
   if (c.has_hud == 0) return false;
   const ivec2 h = clamp(ivec2((float(x) + 0.5) * float(c.hud_width) / float(c.width), (float(y) + 0.5) * float(c.hud_height) / float(c.height)),
                         ivec2(0), ivec2(c.hud_width - 1, c.hud_height - 1));
+  if (c.has_hud == 2) return (imageLoad(hud_pre, h).r & 0x7FFFu) != kHudWhite || (imageLoad(hud_final, h).r & 0x7FFFu) != 0u;
   return imageLoad(hud_pre, h).r != imageLoad(hud_final, h).r;
 }
 
@@ -72,10 +91,38 @@ vec3 ct16(uint word) {
 // before the HUD and the final pixel are known, so the blend is undone where it is plain: every channel darkened by the same
 // factor is a black panel of opacity 1 - factor, every channel moved the same share of the way to white a white one; anything
 // else (text, needles, icons) is solid HUD with the picture's colour. Without this, the panels carried the scene behind them.
+// The HUD layers (has_hud 2): every GS blend is linear in the colour under it, out = k * under + m, so over black the layer holds m
+// and over white k + m. m is the HUD's colour already multiplied by its cover, and 1 - k its cover (alpha): an opaque pixel has k 0,
+// a see-through panel k between, an added glow (k 1) adds its colour and covers nothing. Exact, whatever the scene behind.
+vec4 hud_layer_pixel(ivec2 h) {
+  const uint white_word = imageLoad(hud_pre, h).r & 0x7FFFu, black_word = imageLoad(hud_final, h).r & 0x7FFFu;
+  if (white_word == kHudWhite && black_word == 0u) return vec4(0.0);
+  const vec3 over_black = ct16(black_word) / 31.0, over_white = ct16(white_word) / 31.0;
+  const vec3 through = clamp(over_white - over_black, 0.0, 1.0);
+  const float cover = clamp(1.0 - (through.r + through.g + through.b) / 3.0, 0.0, 1.0);
+  return vec4(over_black, cover);
+}
+
 vec4 hud_pixel(int x, int y) {
+  if (overlay_at(x, y)) {  // the mirror, as the game's picture had it, narrowed about its middle by overlay_squeeze (no mirror outside)
+    // The mirror is 260 of the picture's 640 pixels wide for a 4:3 screen; the game already narrows it for a widescreen it knows
+    // (16:9: 195), not for a wider one. It should show as wide as it would on the 4:3 screen: 260 / 640 times overlay_squeeze (4/3 over
+    // the panel's aspect) of the picture's width, never wider than the game drew it.
+    const float k = min(1.0, 0.40625 * c.overlay_squeeze / (c.overlay_x1 - c.overlay_x0));
+    if (k >= 0.999) return vec4(mirror_pixel(x, y).rgb, 1.0);
+    const float x0 = c.overlay_x0 * float(c.width), x1 = c.overlay_x1 * float(c.width);
+    const float xs = 0.5 * (x0 + x1) + ((float(x) + 0.5) - 0.5 * (x0 + x1)) / k;  // the source position of this panel pixel
+    if (xs < x0 || xs >= x1) return vec4(0.0);
+    const float f = xs - 0.5;
+    const int i0 = int(floor(f));
+    const int lo = int(ceil(x0)), hi = int(floor(x1)) - 1;
+    const vec3 a = mirror_pixel(clamp(i0, lo, hi), y).rgb, b = mirror_pixel(clamp(i0 + 1, lo, hi), y).rgb;
+    return vec4(mix(a, b, f - float(i0)), 1.0);
+  }
   if (c.has_hud == 0) return vec4(0.0);
   const ivec2 h = clamp(ivec2((float(x) + 0.5) * float(c.hud_width) / float(c.width), (float(y) + 0.5) * float(c.hud_height) / float(c.height)),
                         ivec2(0), ivec2(c.hud_width - 1, c.hud_height - 1));
+  if (c.has_hud == 2) return hud_layer_pixel(h);
   const uint pre_word = imageLoad(hud_pre, h).r, final_word = imageLoad(hud_final, h).r;
   if (pre_word == final_word) return vec4(0.0);
   const vec3 pre = ct16(pre_word), fin = ct16(final_word);
@@ -219,7 +266,7 @@ void main() {
     vec4 own = imageLoad(picture, ivec2(out_x, y));  // a frame without eye passes (menus, a replay camera) stays the game's picture
     if (c.has_near != 0) {
       own = vec4(match_tone(eye_filtered(eye, out_x, y)), 1.0);
-      if (c.hud_out == 0 && hud_at(out_x, y)) own = imageLoad(picture, ivec2(out_x, y));
+      if (c.hud_out == 0 && hud_at(out_x, y)) own = overlay_at(out_x, y) ? mirror_pixel(out_x, y) : imageLoad(picture, ivec2(out_x, y));
     }
     imageStore(eyes, ivec2(x, y), own);
     return;
@@ -297,6 +344,6 @@ void main() {
     }
   }
   // The HUD stays where the game drew it, the same in both eyes (unless it is shown on its own, hud_out).
-  if (c.hud_out == 0 && hud_at(out_x, y)) colour = imageLoad(picture, ivec2(out_x, y));
+  if (c.hud_out == 0 && hud_at(out_x, y)) colour = overlay_at(out_x, y) ? mirror_pixel(out_x, y) : imageLoad(picture, ivec2(out_x, y));
   imageStore(eyes, ivec2(x, y), colour);
 }
