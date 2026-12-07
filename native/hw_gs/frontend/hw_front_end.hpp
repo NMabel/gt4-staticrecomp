@@ -132,6 +132,7 @@ private:
         bool valid = false;
     };
 
+    void TriangleStripVertices(const StripVertex* vertices, size_t count);  // StripVertices for a triangle strip
     void TakeSnapshot(uint32_t contextIndex);
     Vertex MakeVertex(const GifKick& kick, const ContextRegs& ctx) const;
     bool BuildCandidate(PrimType type, Candidate& candidate) const;
